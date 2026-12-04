@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sori-mp3-core",
+    "crates/sori-mp3-dec",
+    "crates/sori-mp3-enc",
+    "crates/sori-mp3-cli",
+]
+# Size probe for bare-metal targets: its own workspace.
+exclude = ["crates/sori-mp3-dec/scripts/thumb-probe"]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/p14jeffwest/sori-mp3"
+authors = ["Jeff (p14jeffwest)"]
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+struct_excessive_bools = "allow"
+cast_lossless = "allow"
+large_types_passed_by_value = "allow"
+
+# Size measurement for wasm32 (the figure in the README).
+[profile.wasm-size]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

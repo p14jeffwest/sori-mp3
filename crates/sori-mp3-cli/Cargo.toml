@@ -1,0 +1,35 @@
+[package]
+name = "sori-mp3-cli"
+description = "sori — command-line MP3 encoder and inspector built on the pure-Rust sori-mp3 crates (WAV in, MP3 out: CBR, ABR, VBR, presets, gapless tag)."
+# Own version (task E-84, D-0438): the first public release; the workspace 0.0.x line is
+# for the crates that are not released.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+# The CLI contains the encoder, so it is GPL-3.0-only as a whole, or commercially licensed
+# from the copyright holder (D-0438, COMMERCIAL.md).
+license = "GPL-3.0-only"
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["mp3", "audio", "encoder", "cli", "wav"]
+categories = ["multimedia::audio", "multimedia::encoding", "command-line-utilities"]
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+    "/COMMERCIAL.md",
+    "/src/**/*.rs",
+]
+
+[[bin]]
+name = "sori"
+path = "src/main.rs"
+
+[dependencies]
+sori-mp3-core = { version = "0.1.1", path = "../sori-mp3-core", features = ["std"] }
+sori-mp3-dec = { version = "0.1.1", path = "../sori-mp3-dec", features = ["std"] }
+sori-mp3-enc = { version = "0.3.0", path = "../sori-mp3-enc", features = ["std"] }
+
+[lints]
+workspace = true

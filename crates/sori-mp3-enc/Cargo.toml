@@ -1,0 +1,58 @@
+[package]
+name = "sori-mp3-enc"
+description = "Pure-Rust MP3 (MPEG-1/2 Layer III) encoder: CBR, ABR and VBR, gapless Info tag, built-in resampling, streaming. no_std + alloc, no dependencies, no unsafe."
+# Task E-76 (API.md §5.1 E-d): the encoder leaves the workspace 0.0.x line; the user
+# surface (API.md §5.2) is fixed per minor, `lab` stays outside semver. 0.2.0: task E-80
+# (`Quality::Standard` = ABR 160). 0.2.1: task E-86 (ABR after a silent lead-in).
+# 0.3.0: task E-83 (VBR V4 = one-pass G-k + C68, T-177).
+version = "0.3.0"
+edition.workspace = true
+rust-version.workspace = true
+# GPL-3.0-only, or a commercial license from the copyright holder (D-0438, COMMERCIAL.md).
+license = "GPL-3.0-only"
+repository.workspace = true
+authors.workspace = true
+documentation = "https://docs.rs/sori-mp3-enc"
+readme = "README.md"
+keywords = ["mp3", "audio", "encoder", "no_std", "wasm"]
+categories = ["multimedia::audio", "multimedia::encoding", "no-std", "wasm"]
+# What crates.io gets: the library and its docs. Tests, examples and their data stay in the
+# source repository.
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/COMMERCIAL.md",
+    "/src/**/*.rs",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Built-in resampling for `EncoderConfig::output_rate` (design 18 §2, D-0182): on by default.
+default = ["resample"]
+resample = ["sori-mp3-core/resample"]
+std = ["sori-mp3-core/std"]
+# Slow f64 reference of the psychoacoustic model (design 06 §6.1; tests and T-04 only).
+reference = ["std"]
+# Experiment branches of `Overrides` that no measurement has adopted (D-0138 ①, task E-13a):
+# off in product builds (size, D-0013); `conformance` turns it on for the measurements.
+experiments = []
+
+[dependencies]
+sori-mp3-core = { version = "0.1.1", path = "../sori-mp3-core" }
+
+[dev-dependencies]
+# Round-trip tests run the encoder output through our own decoder (design 08 §8 ②⑥).
+sori-mp3-dec = { path = "../sori-mp3-dec" }
+
+[lints]
+workspace = true
+
+# Integration example; its tests run with `cargo test`.
+[[example]]
+name = "gopang_facade"
+test = true
+required-features = ["resample"]

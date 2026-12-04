@@ -1,0 +1,27 @@
+# D-13 / D-14: flash and RAM footprint of the heap-free decoder on a bare-metal target.
+# **Not a product crate**; its own workspace (not a member of the root workspace). See
+# `measure.sh`.
+[package]
+name = "thumb-probe"
+description = "Not a product crate: thumbv7em size probe for the heap-free sori-mp3-dec (D-13, D-14)."
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[features]
+default = ["huffman-lut"]
+# Forwarded to the decoder (D-14): two-level Huffman lookup tables instead of the bit tree.
+huffman-lut = ["sori-mp3-dec/huffman-lut"]
+
+[dependencies]
+sori-mp3-dec = { path = "../..", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = 0
