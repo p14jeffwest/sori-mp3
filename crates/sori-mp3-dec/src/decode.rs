@@ -22,10 +22,10 @@ use alloc::vec::Vec;
 use sori_mp3_core::tables::ISO_BIG_VALUE_TABLES;
 use sori_mp3_core::{FrameHeader, LameTag, SideInfo};
 
-use crate::granule::decode_main_data;
+use crate::granule::{decode_main_data_into, FrameMainData};
 use crate::hybrid::{HybridBlock, HybridState, SubbandSamples};
 use crate::reservoir::{Assembled, BitReservoir};
-use crate::spectrum::decode_granule;
+use crate::spectrum::{decode_granule_into, GranuleSpectrum};
 use crate::stream::{decode_all, DecoderOptions, Trim};
 use crate::synth::SynthState;
 
@@ -36,6 +36,12 @@ pub struct FrameDecoder {
     hybrid: HybridState,
     synth: SynthState,
     channels: Option<u8>,
+    /// Work areas of one frame, kept so that they are neither rebuilt nor moved for every
+    /// granule (as in [`crate::stream::Decoder`], task D-16). Nothing in them outlives a
+    /// frame.
+    md: FrameMainData,
+    spec: GranuleSpectrum,
+    sb: [SubbandSamples; 2],
 }
 
 impl Default for FrameDecoder {
@@ -53,6 +59,9 @@ impl FrameDecoder {
             hybrid: HybridState::new(),
             synth: SynthState::new(),
             channels: None,
+            md: FrameMainData::new(),
+            spec: GranuleSpectrum::new(),
+            sb: [[[0.0; 18]; 32]; 2],
         }
     }
 
@@ -85,30 +94,46 @@ impl FrameDecoder {
     ) -> (usize, bool) {
         let fch = header.channels().clamp(1, 2);
         let och = *self.channels.get_or_insert(fch);
+        self.decode_frame_with(header, bytes, |synth, sb, _| {
+            Self::synth_granule(synth, sb, och, out);
+        })
+    }
+
+    /// Decode one frame up to the subband samples and hand each granule (`sb`: one entry
+    /// per channel of the frame; granule index 0 or 1) to `emit` for synthesis. Returns
+    /// `(samples per channel, main data decoded)`.
+    fn decode_frame_with(
+        &mut self,
+        header: &FrameHeader,
+        bytes: &[u8],
+        mut emit: impl FnMut(&mut SynthState, &[SubbandSamples], usize),
+    ) -> (usize, bool) {
+        let fch = header.channels().clamp(1, 2);
         let ngr = usize::from(header.granules().clamp(1, 2));
         let mut decoded = false;
         if let Ok(si) = SideInfo::parse_frame(header, bytes) {
             if let Ok(Assembled::Ready(main)) = self.reservoir.push(header, bytes, &si) {
-                let md = decode_main_data(header, &si, &main, &ISO_BIG_VALUE_TABLES);
+                decode_main_data_into(header, &si, &main, &ISO_BIG_VALUE_TABLES, &mut self.md);
                 decoded = true;
                 for gr in 0..ngr {
-                    let mut spec = decode_granule(header, &si, &md, gr);
-                    let sb = self.hybrid.granule_spectrum(&si, gr, &mut spec);
-                    let nch = usize::from(spec.channels.clamp(1, 2));
-                    self.synth_granule(&sb[..nch], och, out);
+                    decode_granule_into(header, &si, &self.md, gr, &mut self.spec);
+                    self.hybrid
+                        .granule_spectrum_into(&si, gr, &mut self.spec, &mut self.sb);
+                    let nch = usize::from(self.spec.channels.clamp(1, 2));
+                    emit(&mut self.synth, &self.sb[..nch], gr);
                 }
             }
         } else {
             let _ = self.reservoir.push_slots_only(header, bytes);
         }
         if !decoded {
-            for _ in 0..ngr {
-                let mut sb = [[[0.0f32; 18]; 32]; 2];
-                for (ch, s) in sb.iter_mut().enumerate().take(usize::from(fch)) {
+            for gr in 0..ngr {
+                for (ch, s) in self.sb.iter_mut().enumerate().take(usize::from(fch)) {
                     let mut xr = [0.0f32; 576];
-                    *s = self.hybrid.granule(ch, &mut xr, HybridBlock::Long(0));
+                    self.hybrid
+                        .granule_into(ch, &mut xr, HybridBlock::Long(0), s);
                 }
-                self.synth_granule(&sb[..usize::from(fch)], och, out);
+                emit(&mut self.synth, &self.sb[..usize::from(fch)], gr);
             }
         }
         (576 * ngr, decoded)
@@ -134,24 +159,54 @@ impl FrameDecoder {
         (n, fch, decoded)
     }
 
+    /// Like [`decode_frame_native`](Self::decode_frame_native) but planar: the frame's
+    /// first channel goes to `left` and, for a stereo frame, the second to `right`, each
+    /// from index 0 (a mono frame leaves `right` untouched). A frame has at most 1152
+    /// samples per channel; samples that do not fit in a slice are computed and not
+    /// stored. The samples are those of the interleaved functions, bit for bit. Returns
+    /// `(samples per channel, channels written, main data decoded)`.
+    pub fn decode_frame_planar(
+        &mut self,
+        header: &FrameHeader,
+        bytes: &[u8],
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> (usize, u8, bool) {
+        let fch = header.channels().clamp(1, 2);
+        self.channels.get_or_insert(fch);
+        let (n, decoded) = self.decode_frame_with(header, bytes, |synth, sb, gr| {
+            for (ch, (s, plane)) in sb.iter().zip([&mut *left, &mut *right]).enumerate() {
+                let dst = plane.get_mut(gr * 576..).unwrap_or(&mut []);
+                synth.granule_into(ch, s, dst, 1, 0);
+            }
+        });
+        (n, fch, decoded)
+    }
+
     /// Synthesise one granule of `sb.len()` channels and append it interleaved with `och`
     /// output channels.
-    fn synth_granule(&mut self, sb: &[SubbandSamples], och: u8, out: &mut Vec<f32>) {
-        let mut pcm = [[0.0f32; 576]; 2];
-        for (ch, (p, s)) in pcm.iter_mut().zip(sb.iter()).enumerate() {
-            *p = self.synth.granule(ch, s);
-        }
-        if sb.len() == 1 {
-            pcm[1] = pcm[0];
-        }
-        if och == 1 {
-            out.extend_from_slice(&pcm[0]);
-        } else {
-            out.reserve(2 * 576);
-            for (&l, &r) in pcm[0].iter().zip(pcm[1].iter()) {
-                out.push(l);
-                out.push(r);
+    fn synth_granule(synth: &mut SynthState, sb: &[SubbandSamples], och: u8, out: &mut Vec<f32>) {
+        let Some(first) = sb.first() else {
+            return;
+        };
+        let stride = if och == 1 { 1 } else { 2 };
+        let at = out.len();
+        out.resize(at + 576 * stride, 0.0);
+        let dst = &mut out[at..];
+        synth.granule_into(0, first, dst, stride, 0);
+        match (sb.get(1), stride) {
+            (Some(second), 2) => synth.granule_into(1, second, dst, 2, 1),
+            (Some(second), _) => {
+                // Stereo frame, mono output: channel 1 keeps its own state.
+                let _ = synth.granule(1, second);
             }
+            (None, 2) => {
+                // Mono frame, stereo output: both channels get channel 0.
+                for pair in dst.chunks_exact_mut(2) {
+                    pair[1] = pair[0];
+                }
+            }
+            (None, _) => {}
         }
     }
 }

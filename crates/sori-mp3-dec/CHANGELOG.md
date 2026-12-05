@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.1.1 (unreleased)
+## 0.1.2 (unreleased)
+
+- `FrameDecoder::decode_frame_planar`: one frame into a slice per channel, for callers
+  that keep channels apart (the Symphonia adapter `symphonia-sori-mp3`). Same samples as
+  the interleaved functions.
+- `FrameDecoder` now decodes the way `Decoder` does since 0.1.1 (work areas kept in the
+  value, PCM written in place): faster, same output.
+
+## 0.1.1 (2026-12-04)
 
 About twice as fast; every output sample has the same `f32` bits as in 0.1.0. Needs
 `sori-mp3-core` 0.1.1.

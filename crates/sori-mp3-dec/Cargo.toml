@@ -1,7 +1,7 @@
 [package]
 name = "sori-mp3-dec"
 description = "Pure-Rust MP3 (MPEG-1/2/2.5 Layer III) decoder: ISO/IEC 11172-4 full-accuracy output, gapless, seeking, push and pull streaming. no_std, optional heap-free build, no dependencies, no unsafe."
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

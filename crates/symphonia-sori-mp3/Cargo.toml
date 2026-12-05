@@ -1,0 +1,36 @@
+[package]
+name = "symphonia-sori-mp3"
+description = "MP3 decoder for Symphonia backed by sori-mp3-dec: ISO/IEC 11172-4 full-accuracy output, bit-reproducible, no unsafe. Register it and Symphonia decodes MP3 with it."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+documentation = "https://docs.rs/symphonia-sori-mp3"
+readme = "README.md"
+keywords = ["mp3", "audio", "decoder", "symphonia", "codec"]
+categories = ["multimedia::audio", "multimedia::encoding"]
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/src/**/*.rs",
+    "/examples/**/*.rs",
+]
+
+[dependencies]
+sori-mp3-dec = { version = "0.1.2", path = "../sori-mp3-dec" }
+# Symphonia is MPL-2.0: used as a dependency only, unmodified.
+symphonia-core = "0.5.4"
+
+[dev-dependencies]
+# The format reader (demuxer) and Symphonia's own MP3 decoder to compare with.
+symphonia = { version = "0.5.4", default-features = false, features = ["mp3"] }
+# Frame cutting and the 16-bit conversion of the conformance judgement (tests only).
+sori-mp3-core = { version = "0.1.1", path = "../sori-mp3-core" }
+
+[lints]
+workspace = true

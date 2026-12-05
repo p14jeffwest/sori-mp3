@@ -1,0 +1,48 @@
+[package]
+name = "sori-mp3"
+description = "Pure-Rust MP3 decoder and encoder. The decoder (default) passes ISO/IEC 11172-4 at full accuracy; the encoder is an optional feature. no_std, no dependencies outside the sori-mp3 crates, no unsafe."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+# This crate and what it links by default (the decoder). The optional `encoder` feature
+# links sori-mp3-enc, which is GPL-3.0-only or commercial — see README.md.
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/p14jeffwest/sori-mp3"
+authors.workspace = true
+documentation = "https://docs.rs/sori-mp3"
+readme = "README.md"
+keywords = ["mp3", "audio", "decoder", "encoder", "no_std"]
+categories = ["multimedia::audio", "multimedia::encoding", "no-std"]
+include = [
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/src/**/*.rs",
+]
+
+[package.metadata.docs.rs]
+# The documentation shows the encoder too, marked with its feature.
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["alloc", "huffman-lut"]
+# Heap-using API (`Decoder::push`, `decode_all`, …). Off: the decoder keeps every buffer
+# inside itself and the crate does not link `alloc` (see sori-mp3-dec).
+alloc = ["sori-mp3-dec/alloc"]
+# `std::io::Read` sources and `std::error::Error` impls of the crates below.
+std = ["alloc", "sori-mp3-dec/std", "sori-mp3-enc?/std"]
+# Decoder: Huffman decoding through lookup tables (faster, about 14 KB of constants).
+huffman-lut = ["sori-mp3-dec/huffman-lut"]
+# The encoder, as `sori_mp3::enc`. **Changes the license of what you build**: this links
+# sori-mp3-enc, which is GPL-3.0-only (or under a commercial license).
+encoder = ["dep:sori-mp3-enc", "alloc"]
+
+[dependencies]
+sori-mp3-dec = { version = "0.1.1", path = "../sori-mp3-dec", default-features = false }
+sori-mp3-enc = { version = "0.3.0", path = "../sori-mp3-enc", optional = true }
+
+[lints]
+workspace = true

@@ -1,10 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/sori-mp3",
     "crates/sori-mp3-core",
     "crates/sori-mp3-dec",
     "crates/sori-mp3-enc",
     "crates/sori-mp3-cli",
+    "crates/symphonia-sori-mp3",
 ]
 # Size probe for bare-metal targets: its own workspace.
 exclude = ["crates/sori-mp3-dec/scripts/thumb-probe"]

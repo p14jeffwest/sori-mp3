@@ -13,6 +13,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Dependencies of the Symphonia adapter's tests: versions that still build with the
+  # workspace's rust-version, not simply the newest.
+  CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
 
 jobs:
   test:
@@ -33,7 +36,7 @@ jobs:
       # Round-trip and carrier tests compare with ffmpeg (they skip themselves without it).
       - run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
       # ISO/IEC 11172-4 and 13818-4 conformance streams (tests skip themselves without them).
-      - run: crates/conformance/scripts/fetch-vectors.sh
+      - run: bash crates/conformance/scripts/fetch-vectors.sh
       - run: cargo test --workspace --release
       - if: matrix.toolchain == '1.97'
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -55,11 +58,14 @@ jobs:
         with:
           components: clippy
       - run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
-      - run: crates/conformance/scripts/fetch-vectors.sh
+      - run: bash crates/conformance/scripts/fetch-vectors.sh
       - run: cargo test --workspace --release --all-features
       - run: cargo test -p sori-mp3-core -p sori-mp3-dec --release --no-default-features
+      # sori-mp3 (the façade): the heap-free decoder build, and the encoder feature alone.
+      - run: cargo build -p sori-mp3 --no-default-features
+      - run: cargo test -p sori-mp3 --release --features encoder
       - run: cargo clippy -p sori-mp3-core -p sori-mp3-dec --no-default-features --all-targets -- -D warnings
-      - run: crates/sori-mp3-dec/tests/noalloc-identity.sh
+      - run: bash crates/sori-mp3-dec/tests/noalloc-identity.sh
 
   # Bare-metal and WebAssembly targets.
   no_std:
@@ -72,7 +78,9 @@ jobs:
       - run: cargo build -p sori-mp3-dec --release --no-default-features --target thumbv7em-none-eabihf
       - run: cargo build -p sori-mp3-dec --release --no-default-features --features huffman-lut --target thumbv7em-none-eabihf
       - run: cargo build -p sori-mp3-enc --release --target thumbv7em-none-eabihf
+      - run: cargo build -p sori-mp3 --release --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo build -p sori-mp3 --release --no-default-features --features encoder --target thumbv7em-none-eabihf
       - run: cargo build -p sori-mp3-core -p sori-mp3-dec -p sori-mp3-enc --release --target wasm32-unknown-unknown
       - run: cargo build -p sori-mp3-core -p sori-mp3-dec --release --no-default-features --target wasm32-unknown-unknown
       # Flash and RAM sections of the decoder on Cortex-M4F.
-      - run: crates/sori-mp3-dec/scripts/thumb-probe/measure.sh
+      - run: bash crates/sori-mp3-dec/scripts/thumb-probe/measure.sh

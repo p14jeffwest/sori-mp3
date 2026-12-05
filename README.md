@@ -5,12 +5,20 @@ MP3 (MPEG Audio Layer III) in pure Rust — an encoder and a decoder. No C, no F
 
 *sori* (소리) is Korean for "sound".
 
+```toml
+[dependencies]
+sori-mp3 = "0.1"                                        # the decoder (MIT OR Apache-2.0)
+# sori-mp3 = { version = "0.1", features = ["encoder"] }  # + the encoder (GPL-3.0-only or commercial)
+```
+
 | crate | what | license |
 |---|---|---|
+| [`sori-mp3`](crates/sori-mp3) | the one to depend on: the decoder, and the encoder behind the `encoder` feature (re-exports only) | MIT OR Apache-2.0; with `encoder`: GPL-3.0-only or commercial |
 | [`sori-mp3-enc`](crates/sori-mp3-enc) | the encoder: CBR, ABR, VBR, presets, gapless tag, resampling, streaming | GPL-3.0-only or commercial |
 | [`sori-mp3-cli`](crates/sori-mp3-cli) | `sori`, the command-line encoder | GPL-3.0-only or commercial |
 | [`sori-mp3-dec`](crates/sori-mp3-dec) | the decoder: ISO/IEC 11172-4 full accuracy, gapless, seeking, streaming | MIT OR Apache-2.0 |
 | [`sori-mp3-core`](crates/sori-mp3-core) | frame sync, tags, tables and the other shared building blocks | MIT OR Apache-2.0 |
+| [`symphonia-sori-mp3`](crates/symphonia-sori-mp3) | the decoder as an MP3 codec for [Symphonia](https://crates.io/crates/symphonia) (the only crate here with a dependency outside this repository) | MIT OR Apache-2.0 |
 
 ## Encoder quality
 
@@ -27,10 +35,13 @@ quality number can differ from LAME's; with the sizes matched, V0–V4 are level
 
 ## Licenses
 
-The decoder crates are MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). The encoder and
-the CLI are GPL-3.0-only (their `LICENSE` files); a commercial license for use without the
-GPL's terms is available from the copyright holder — see
-[`crates/sori-mp3-enc/COMMERCIAL.md`](crates/sori-mp3-enc/COMMERCIAL.md).
+The decoder crates, the Symphonia adapter and `sori-mp3` itself are MIT OR Apache-2.0
+(`LICENSE-MIT`, `LICENSE-APACHE`). The encoder and the CLI are GPL-3.0-only (their `LICENSE`
+files); a commercial license for use without the GPL's terms is available from the
+copyright holder — see
+[`crates/sori-mp3-enc/COMMERCIAL.md`](crates/sori-mp3-enc/COMMERCIAL.md). `sori-mp3` links
+the encoder only when its `encoder` feature is turned on; the GPL then applies to what you
+build.
 
 ## Contributing
 

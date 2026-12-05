@@ -201,3 +201,51 @@ fn native_reports_frames_without_main_data() {
     );
     assert!(pcm.iter().all(|&v| v == 0.0));
 }
+
+#[test]
+fn planar_is_the_native_decode_bit_for_bit() {
+    // D-17: impulse mono, silent stereo, impulse mono again, a broken frame — each frame's
+    // channels land in their own slices with the samples of `decode_frame_native`.
+    use sori_mp3_core::FrameIter;
+    let mut st = vec![0u8; FRAME_LEN];
+    st[..4].copy_from_slice(&0xFFFB_9064u32.to_be_bytes());
+    let mut broken = silent_frame();
+    broken[4] = 0xFF; // main_data_begin reaches before the stream
+    broken[5] = 0x80;
+    let mut data = impulse_frame();
+    data.extend_from_slice(&st);
+    data.extend_from_slice(&impulse_frame());
+    data.extend_from_slice(&broken);
+    let (mut a, mut b) = (FrameDecoder::new(), FrameDecoder::new());
+    for f in FrameIter::new(&data) {
+        let mut native = Vec::new();
+        let want = a.decode_frame_native(&f.header, f.bytes, &mut native);
+        let (mut left, mut right) = ([f32::NAN; 1152], [f32::NAN; 1152]);
+        let got = b.decode_frame_planar(&f.header, f.bytes, &mut left, &mut right);
+        assert_eq!(got, want);
+        let ch = usize::from(want.1);
+        for (i, frame) in native.chunks_exact(ch).enumerate() {
+            assert_eq!(frame[0].to_bits(), left[i].to_bits());
+            if ch == 2 {
+                assert_eq!(frame[1].to_bits(), right[i].to_bits());
+            }
+        }
+        // A mono frame leaves the second slice alone.
+        assert_eq!(right.iter().all(|v| v.is_nan()), ch == 1);
+    }
+    // Slices that are too short: the state still advances, nothing is written past them.
+    let (mut cut, mut whole) = (FrameDecoder::new(), FrameDecoder::new());
+    let first = FrameIter::new(&data).next().unwrap();
+    let mut short = [f32::NAN; 600];
+    cut.decode_frame_planar(&first.header, first.bytes, &mut short, &mut []);
+    let mut full = [0.0f32; 1152];
+    whole.decode_frame_planar(&first.header, first.bytes, &mut full, &mut []);
+    assert!(short
+        .iter()
+        .zip(&full)
+        .all(|(got, want)| got.to_bits() == want.to_bits()));
+    let (mut next_cut, mut next_whole) = (Vec::new(), Vec::new());
+    cut.decode_frame_native(&first.header, first.bytes, &mut next_cut);
+    whole.decode_frame_native(&first.header, first.bytes, &mut next_whole);
+    assert_eq!(next_cut, next_whole);
+}

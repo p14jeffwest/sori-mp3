@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 (unreleased)
+## 0.1.1 (2026-12-04)
 
 Released together with `sori-mp3-dec` 0.1.1 (a faster decoder with the same output).
 
