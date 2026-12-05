@@ -1,0 +1,5 @@
+/target/
+/python/sori_mp3/*.so
+/python/sori_mp3/*.pyd
+.pytest_cache/
+__pycache__/

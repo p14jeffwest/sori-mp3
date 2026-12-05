@@ -1,0 +1,35 @@
+# Task E-85 (D-0438): the `sori-mp3` Python package — maturin builds the PyO3 extension
+# (`sori_mp3._sori_mp3`, abi3) and ships it with the pure-Python wrapper in `python/`.
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "sori-mp3"
+description = "MP3 encoder (LAME-level, pure Rust) and decoder for Python: PCM to MP3 and back, no C."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "COMMERCIAL.md"]
+authors = [{ name = "Jeff (p14jeffwest)" }]
+keywords = ["mp3", "audio", "encoder", "decoder", "rust"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Sound/Audio :: Conversion",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+numpy = ["numpy"]
+test = ["pytest", "numpy"]
+
+[project.urls]
+Repository = "https://github.com/p14jeffwest/sori-mp3"
+
+[tool.maturin]
+python-source = "python"
+module-name = "sori_mp3._sori_mp3"
+features = []

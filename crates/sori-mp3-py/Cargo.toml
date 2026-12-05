@@ -1,0 +1,40 @@
+# Task E-85 (D-0438): Python binding of the sori MP3 encoder and decoder — PyO3 (abi3,
+# Python >= 3.9) built with maturin. Its own workspace (like `crates/sori-web`), so the root
+# workspace and its lock stay free of PyO3: core, dec and enc keep zero dependencies.
+[package]
+name = "sori-mp3-py"
+description = "Python binding of the sori-mp3 encoder (GPL-3.0-only + commercial) and decoder: encode PCM to MP3, decode MP3 to PCM."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+# GPL-3.0-only, or a commercial license from the copyright holder (D-0438, COMMERCIAL.md):
+# the module links the encoder.
+license = "GPL-3.0-only"
+repository = "https://github.com/p14jeffwest/sori-mp3"
+authors = ["Jeff (p14jeffwest)"]
+readme = "README.md"
+# Not a crates.io crate: it ships as a Python wheel (maturin, PyPI by Jeff).
+publish = false
+
+[workspace]
+
+[lib]
+name = "_sori_mp3"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sori-mp3-enc = { path = "../sori-mp3-enc" }
+sori-mp3-dec = { path = "../sori-mp3-dec" }
+# Apache-2.0 OR MIT. abi3: one wheel per platform for every CPython >= 3.9.
+pyo3 = { version = "0.30.1", features = ["abi3-py39"] }
+
+[[example]]
+# The Rust reference of the byte-identity tests (tests/test_sori_mp3.py).
+name = "ref_encode"
+
+# Same clippy set as the root workspace.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
