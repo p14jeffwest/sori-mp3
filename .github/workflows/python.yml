@@ -44,6 +44,9 @@ jobs:
         shell: bash
         working-directory: crates/sori-mp3-py
         run: |
+          # The manylinux build runs in a root container and leaves target/ owned by root;
+          # the byte-identity tests build the Rust reference (ref_encode) into it.
+          if [ "$RUNNER_OS" = Linux ] && [ -d target ]; then sudo chown -R "$(id -u):$(id -g)" target; fi
           python -m pip install pytest numpy
           python -m pip install --no-index --find-links dist sori-mp3
           rm -rf python   # import the installed wheel, not the source tree
