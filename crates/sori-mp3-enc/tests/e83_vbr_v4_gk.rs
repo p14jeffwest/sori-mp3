@@ -11,7 +11,20 @@ mod sig;
 
 use e09a::md5;
 use sig::Kind;
-use sori_mp3_enc::lab::{encode_to_vec, EncoderConfig, RateMode};
+use sori_mp3_enc::lab::{EncoderConfig, RateMode};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
 
 const SECS: f32 = 2.0;
 const KINDS: [Kind; 2] = [Kind::Wide, Kind::Clicks];
@@ -24,6 +37,9 @@ fn cfg(nch: u8, mode: RateMode, off: bool) -> EncoderConfig {
     let mut c = EncoderConfig::cbr(44_100, nch, 128);
     c.mode = mode;
     c.overrides.no_vbr_v4_gk = off;
+    // Task E-93 (D-0475): the fingerprints predate V4's C74 hold — its off path (the hold
+    // goes with E-83's bundle; `e93_tests` pins the new bytes).
+    c.overrides.no_hf_keep = true;
     c
 }
 

@@ -22,7 +22,20 @@
 mod e09a;
 
 use e09a::{md5, signal};
-use sori_mp3_enc::lab::{encode_to_vec, EncoderConfig, MsStereo, Preset, QuantShape, RateTable};
+use sori_mp3_enc::lab::{EncoderConfig, MsStereo, Preset, QuantShape, RateTable};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
 
 /// `(preset, fs, channels, kbps, md5)` of `EncoderConfig::cbr` + preset with
 /// `ms_stereo = MsRule` and (MPEG-1 rates) `quant_shape = Partial { eighths: 4 }` on main

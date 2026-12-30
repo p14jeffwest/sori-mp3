@@ -233,6 +233,8 @@ fn check(table: &[(u32, usize, u16, &str)], edit: impl Fn(&mut EncoderConfig)) {
         // E-06f (D-0172): these bytes predate the `MsRule` + α ½ default.
         cfg.overrides.ms_stereo = MsStereo::LrOnly;
         cfg.overrides.quant_shape = QuantShape::Mask;
+        // E-94b (D-0487): the values predate the region search — its off path.
+        cfg.overrides.no_region_search = true;
         // E-21 (D-0211 ②): and the 128 segment's B4 values.
         cfg.overrides.rate_table = RateTable::Off;
         edit(&mut cfg);

@@ -30,9 +30,22 @@ use sori_mp3_enc::lab::RateSelect;
 #[cfg(feature = "experiments")]
 use sori_mp3_enc::lab::{NsProfile, NsScale, SfRepr, SfSmooth};
 use sori_mp3_enc::{
-    lab::{encode_to_vec, EncoderConfig, InfoTagMode, RateMode, RateTable},
+    lab::{EncoderConfig, InfoTagMode, RateMode, RateTable},
     Encoder,
 };
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sig {
@@ -106,7 +119,12 @@ fn pcm(c: &EncoderConfig, s: Sig) -> Vec<f32> {
     }
 }
 
-fn enc(c: EncoderConfig, s: Sig) -> Vec<u8> {
+/// Tasks E-89·E-90 (D-0469·D-0470): the bytes compared here are main's before C70 (CBR 256)
+/// and C71 (CBR 112·128) became defaults — the off paths (no effect on any other cell).
+fn enc(mut c: EncoderConfig, s: Sig) -> Vec<u8> {
+    c.overrides.no_hf21 = true;
+    c.overrides.no_rescue = true;
+    c.overrides.no_v2_all3 = true;
     encode_to_vec(c, &pcm(&c, s)).unwrap()
 }
 
@@ -337,8 +355,12 @@ fn deterministic_across_push_chunks() {
             let mut c = seg(fs);
             c.info_tag = InfoTagMode::None;
             let x = pcm(&c, s);
-            let whole = encode_to_vec(c, &x).unwrap();
-            assert_eq!(whole, encode_to_vec(c, &x).unwrap(), "{fs}: two runs");
+            let whole = sori_mp3_enc::lab::encode_to_vec(c, &x).unwrap();
+            assert_eq!(
+                whole,
+                sori_mp3_enc::lab::encode_to_vec(c, &x).unwrap(),
+                "{fs}: two runs"
+            );
             for chunk in [1usize, 577, 8195] {
                 let mut e = Encoder::new(c).unwrap();
                 let mut out = Vec::new();

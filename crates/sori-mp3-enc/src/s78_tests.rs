@@ -37,6 +37,8 @@ fn sig(secs: usize, gap: f32, seed: u64) -> Vec<f32> {
 
 fn run(pcm: &[f32], g: Option<GkTilt>, a: Option<GkAttack>) -> (Vec<u8>, (u64, u64)) {
     let mut c = EncoderConfig::cbr(44_100, 2, 128);
+    // Task E-91: V2's all3 is a later default — these ES tests measure on the off path.
+    c.overrides.no_v2_all3 = true;
     c.mode = RateMode::Vbr { quality: 2 };
     c.info_tag = InfoTagMode::None;
     let mut e = Encoder::new(c).unwrap();
@@ -142,6 +144,8 @@ fn s78_attack_ranges() {
     let refused =
         |r: Result<(), EncodeError>| matches!(r, Err(EncodeError::Unsupported(Feature::VbrRef)));
     let mut c = EncoderConfig::cbr(44_100, 2, 128);
+    // Task E-91: V2's all3 is a later default — these ES tests measure on the off path.
+    c.overrides.no_v2_all3 = true;
     c.mode = RateMode::Vbr { quality: 3 };
     let mut e = Encoder::new(c).unwrap();
     assert!(refused(e.set_vbr_gk_attack(att(30, 8, 0))), "no tilt");

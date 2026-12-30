@@ -605,3 +605,83 @@ fn e65_choose_table_matches_e64() {
         assert_eq!(choose_table(&is), choose_table_e64(&is));
     }
 }
+
+/// Task E-94 reference: the least big-values bits over the 128 splits, each region priced by
+/// [`choose_table`] on its lines (through `region_bounds`, as the writer reads them).
+fn region_search_ref(is: &[i32; 576], sfb_row: usize, fixed: &HuffPlan) -> u32 {
+    let mut best = u32::MAX;
+    for r0 in 0..16u8 {
+        for r1 in 0..8u8 {
+            let mut q = *fixed;
+            q.region0_count = r0;
+            q.region1_count = r1;
+            let rb = region_bounds(&q.side(), sfb_row);
+            let b = [
+                0,
+                usize::from(rb.r1),
+                usize::from(rb.r2),
+                usize::from(rb.end),
+            ];
+            let bits: u32 = (0..3).map(|r| choose_table(&is[b[r]..b[r + 1]]).1).sum();
+            best = best.min(bits);
+        }
+    }
+    best
+}
+
+/// Task E-94 (R-57 ②): the region search writes the bits it counts, the decoder reads the
+/// same values back, it never costs more than the fixed rule, it reaches the least of the
+/// 128 splits with 08 §5.4's table per region (the reference above; `plan_exact`, which also
+/// tries the linbits tables on small values, can only be as cheap or cheaper), and it keeps
+/// the fixed rule's split when that is as cheap.
+#[test]
+fn e94_region_search_lossless_and_least() {
+    let mut rng = Rng(0x0e94_0e94_0e94_0e94);
+    let (mut saved, mut total, mut moved) = (0u64, 0u64, 0u32);
+    for n in 0..4200u32 {
+        let kind = n % 8;
+        let is = granule(&mut rng, kind);
+        let sfb_row = (n % 9) as usize;
+        let fixed = plan(&is, sfb_row).expect("≤ 8206");
+        let p = plan_search(&is, sfb_row).expect("≤ 8206");
+        let exact = plan_exact(&is, sfb_row).expect("≤ 8206");
+        assert!(p.bits <= fixed.bits, "granule {n} kind {kind}");
+        assert!(p.bits >= exact.bits, "granule {n} kind {kind}");
+        // The fixed rule's big-values bits (the rest of `bits` is the count1 part).
+        let big = (0..3)
+            .map(|r| {
+                let rb = region_bounds(&fixed.side(), sfb_row);
+                let b = [
+                    0,
+                    usize::from(rb.r1),
+                    usize::from(rb.r2),
+                    usize::from(rb.end),
+                ];
+                choose_table(&is[b[r]..b[r + 1]]).1
+            })
+            .sum::<u32>();
+        assert_eq!(
+            p.bits,
+            fixed.bits - big + region_search_ref(&is, sfb_row, &fixed),
+            "granule {n} kind {kind}"
+        );
+        assert!(p.region0_count <= 15 && p.region1_count <= 7);
+        assert_eq!(
+            (p.big_values, p.top, p.count1table_select),
+            (fixed.big_values, fixed.top, fixed.count1table_select)
+        );
+        if p.bits == fixed.bits {
+            assert_eq!(p, fixed, "granule {n}: a tie keeps the fixed rule");
+        } else {
+            moved += 1;
+        }
+        let mut w = BitWriter::new();
+        write(&mut w, &is, &p, sfb_row);
+        assert_eq!(w.bit_len() as u32, p.bits, "granule {n} kind {kind}");
+        let back = decode(w.as_bytes(), p.bits, &p, sfb_row);
+        assert_eq!(back, is, "granule {n} kind {kind} {p:?}");
+        saved += u64::from(fixed.bits - p.bits);
+        total += u64::from(fixed.bits);
+    }
+    assert!(saved > 0 && total > 0 && moved > 0);
+}

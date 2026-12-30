@@ -1,9 +1,9 @@
 # sori-mp3-cli
 
 **`sori` — a command-line MP3 encoder in pure Rust: no C, no `unsafe`.** Built on
-[`sori-mp3-enc`](../sori-mp3-enc), which is level with LAME 3.100 on the 2f quality metric at
-CBR 128–320 kbit/s and ABR 160 (ViSQOL slightly lower at 128 and 320 kbit/s; objective
-metrics, not a listening test — [comparison](../sori-mp3-enc/COMPARISON.md)).
+[`sori-mp3-enc`](../sori-mp3-enc), which is on par with LAME 3.100 on the 2f and ViSQOL
+metrics at CBR 128–320 kbit/s, ABR 160 and VBR V2 (mean differences within the measurement
+error; objective metrics, not a listening test — [comparison](../sori-mp3-enc/COMPARISON.md)).
 
 ```sh
 cargo install sori-mp3-cli
@@ -23,13 +23,11 @@ prints every option.
 
 ## License
 
-GPL-3.0-only (see `LICENSE`), because the program contains the GPL encoder.
-
-- **Why GPL:** the encoder stays free software, and improvements to it stay open.
-- **When you need the commercial license:** to ship the encoder in a program whose source
-  you do not release under the GPL.
-
-Commercial license: sori@gopang.app (details in `COMMERCIAL.md`).
+* Licensed under the **GNU General Public License v3.0 only (GPL-3.0-only)** — see `LICENSE` —
+  because the program contains the encoder.
+  * *Commercial licensing:* If you wish to embed the encoder in a proprietary or closed-source
+    product without GPL obligations, a commercial license is available. Please contact
+    `contact@rustysoft.dev` for details (see `COMMERCIAL.md`).
 
 ## Contributing
 

@@ -33,7 +33,29 @@ use crate::quant::{quant, step34};
 use crate::rate::{
     self, auto_quant_shape, shaped_sf, Init, Layout, AUTO_HI_EIGHTHS, AUTO_HI_KBPS, MAX_BANDS,
 };
-use crate::{encode_to_vec, Encoder, EncoderConfig, OverflowGuard, QuantShape};
+use crate::{Encoder, EncoderConfig, OverflowGuard, QuantShape};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: crate::stream::EncoderConfig,
+    pcm: &[f32],
+) -> Result<alloc::vec::Vec<u8>, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    crate::stream::encode_to_vec(c, pcm)
+}
+
+/// Task E-94b (D-0487): [`crate::Encoder::new`] on this file's off path (as its
+/// `encode_to_vec`).
+fn encoder_new(mut c: crate::stream::EncoderConfig) -> Result<Encoder, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    Encoder::new(c)
+}
 
 const TAU: u8 = 3;
 
@@ -326,7 +348,7 @@ fn structure() {
             c.overrides.overflow_guard = Some(OverflowGuard { tau_e: TAU });
             // E-33: the 128 default's C39 moves `init` after the guard — table-free path.
             c.overrides.rate_table = crate::RateTable::Off;
-            let mut e = Encoder::new(c).unwrap();
+            let mut e = encoder_new(c).unwrap();
             e.coder_mut().capture = Some(Vec::new());
             e.push(&pcm).unwrap();
             e.flush().unwrap();
@@ -430,7 +452,7 @@ fn budget_and_decode() {
                         if nch == 2 && kbps == 128 {
                             pin_e22_default(&mut c.overrides);
                         }
-                        let mut e = Encoder::new(c).unwrap();
+                        let mut e = encoder_new(c).unwrap();
                         e.push(pcm).unwrap();
                         e.flush().unwrap();
                         for g in &e.coder_mut().log {
@@ -481,12 +503,12 @@ fn counters() {
     let pcm = &inputs(44_100, 2, 1.0)[0];
     let mut c = EncoderConfig::cbr(44_100, 2, 128).with_output_rate(crate::RateSelect::Input);
     c.overrides.quant_shape = QuantShape::Partial { eighths: 1 };
-    let mut off = Encoder::new(c).unwrap();
+    let mut off = encoder_new(c).unwrap();
     off.push(pcm).unwrap();
     off.flush().unwrap();
     assert_eq!(off.stats().overflow_guard, crate::GuardStats::default());
     c.overrides.overflow_guard = Some(OverflowGuard { tau_e: TAU });
-    let mut e = Encoder::new(c).unwrap();
+    let mut e = encoder_new(c).unwrap();
     e.push(pcm).unwrap();
     e.flush().unwrap();
     let s = e.stats().overflow_guard;

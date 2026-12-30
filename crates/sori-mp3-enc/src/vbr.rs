@@ -650,6 +650,29 @@ pub const GK_V4: GkTilt = GkTilt {
     tau: 0,
 };
 
+/// Task E-91 (D-0471, T-182 Ⓥ2 — design 17 §10.23 'all3'): VBR V2's default G-k in one pass,
+/// symmetric, with S-77's V2 constants — `β` 1700, `k̄` 146.47 kbps, `n₀` 32, `c` 4352
+/// (`--vbr-gk 1700:146.47:32:4352`).
+pub const GK_V2: GkTilt = GkTilt {
+    beta: 1700,
+    kbar: 14_647,
+    prior: 32,
+    back: 4352,
+    fixed: None,
+    tau: 0,
+};
+
+/// Task E-91 (T-182 Ⓥ2): VBR V2's base `L` (`L′`) under the all3 bundle — re-calibrated on the
+/// public 24 to main's mean size (`--vbr-l v2:-5594`).
+pub const GK_V2_L_PRIME: i32 = -5594;
+
+/// Task E-91 (T-182 Ⓥ2): VBR V2's default C72 reservoir hold — level 400 B, refill 64 B a
+/// frame (`--vbr-hold 400:64`).
+pub const V2_HOLD: ReservoirHold = ReservoirHold {
+    level: 400,
+    fill: 64,
+};
+
 /// Task E-83 (T-177 Ⓖ): VBR V4's base `L` (`L′`, the stereo base; the mono column still adds
 /// on top) under [`GK_V4`] and the C68 keep — the T-155 row's −3743 re-calibrated with the
 /// bundle (`--vbr-l v4:-3933`).
@@ -911,6 +934,46 @@ pub fn frame_len_at(template: &FrameHeader, i: u8) -> usize {
 /// `None` when even `I_MAX` is too small (the capped branch of §10.5).
 pub fn pick_index(template: &FrameHeader, overhead: usize, q: usize, used: usize) -> Option<u8> {
     (I_MIN..=I_MAX).find(|&i| q + frame_len_at(template, i).saturating_sub(overhead) >= used)
+}
+
+/// S-81 (design 17 §10.23, C72): the VBR reservoir hold — a PE-free level rule (D-0151 ③).
+/// A frame takes the smallest index that leaves the reservoir at least at
+/// `min(level, q + fill, max_begin)` bytes after it (so the level is refilled by at most `fill`
+/// bytes a frame and then held); when no index can (the frame is too large), the plain smallest
+/// feasible index — the frame draws the held bytes. Only the bitstream length moves; the noise
+/// target and the coded frame are the same (the capped branch reads the reservoir it is given).
+///
+/// Task E-91 (D-0471, T-182): both builds — part of VBR V2's default ([`V2_HOLD`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReservoirHold {
+    /// The held level (bytes, ≤ 511).
+    pub level: u16,
+    /// The largest refill a frame (bytes, ≥ 1).
+    pub fill: u16,
+}
+
+impl ReservoirHold {
+    /// `level` 1…511, `fill` 1…511.
+    pub const fn is_valid(self) -> bool {
+        self.level >= 1 && self.level <= 511 && self.fill >= 1 && self.fill <= 511
+    }
+
+    /// The index for a frame of `used` main-data bytes with `q` reservoir bytes before it.
+    pub fn pick(
+        self,
+        template: &FrameHeader,
+        overhead: usize,
+        q: usize,
+        used: usize,
+        max_begin: usize,
+    ) -> Option<u8> {
+        let target = usize::from(self.level)
+            .min(q + usize::from(self.fill))
+            .min(max_begin);
+        (I_MIN..=I_MAX)
+            .find(|&i| q + frame_len_at(template, i).saturating_sub(overhead) >= used + target)
+            .or_else(|| pick_index(template, overhead, q, used))
+    }
 }
 
 /// Xing flags (frames, bytes, TOC); quality adds `0x8`.

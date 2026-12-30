@@ -27,9 +27,31 @@ use crate::encoder::BlockMode;
 use crate::outer::{fast_v1, DrawOuter, FastOuter, FrameInput, GranuleInfo, OuterLayer, FAST_HIST};
 use crate::stream::FrameRec;
 use crate::{
-    encode_to_vec, EncodeError, Encoder, EncoderConfig, Feature, InfoTagMode, Outer, Overrides,
-    QuantSearch, ShortBudgetWeight, ShortReservoirDraw,
+    EncodeError, Encoder, EncoderConfig, Feature, InfoTagMode, Outer, Overrides, QuantSearch,
+    ShortBudgetWeight, ShortReservoirDraw,
 };
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: crate::stream::EncoderConfig,
+    pcm: &[f32],
+) -> Result<alloc::vec::Vec<u8>, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    crate::stream::encode_to_vec(c, pcm)
+}
+
+/// Task E-94b (D-0487): [`crate::Encoder::new`] on this file's off path (as its
+/// `encode_to_vec`).
+fn encoder_new(mut c: crate::stream::EncoderConfig) -> Result<Encoder, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    Encoder::new(c)
+}
 
 /// A tone with noise bursts every ~0.25 s (attacks), interleaved; the right channel a
 /// delayed, quieter copy plus its own tone.
@@ -73,7 +95,7 @@ pub(crate) fn run(c: EncoderConfig, pcm: &[f32], blocks: Option<BlockMode>) -> (
     c.info_tag = InfoTagMode::None;
     let mut enc = match blocks {
         Some(b) => Encoder::with_blocks(c, b).unwrap(),
-        None => Encoder::new(c).unwrap(),
+        None => encoder_new(c).unwrap(),
     };
     let mut out = Vec::new();
     enc.push(pcm).unwrap();
@@ -132,7 +154,7 @@ fn overrides_defaults_and_refusals() {
     assert_eq!(d.short_reservoir_draw, ShortReservoirDraw::Current);
     let lsf = cfg(22_050, 2, 64, |o| o.outer = Outer::FastV1);
     assert_eq!(
-        Encoder::new(lsf).err(),
+        encoder_new(lsf).err(),
         Some(EncodeError::Unsupported(Feature::OuterLsf))
     );
     for w in [ShortBudgetWeight::W1_5, ShortBudgetWeight::W2_0] {
@@ -141,10 +163,10 @@ fn overrides_defaults_and_refusals() {
             o.quant_search = QuantSearch::Hull;
         });
         assert_eq!(
-            Encoder::new(h).err(),
+            encoder_new(h).err(),
             Some(EncodeError::Unsupported(Feature::ShortWeightHull))
         );
-        assert!(Encoder::new(cfg(22_050, 1, 64, |o| o.short_budget_weight = w)).is_ok());
+        assert!(encoder_new(cfg(22_050, 1, 64, |o| o.short_budget_weight = w)).is_ok());
     }
     for outer in [Outer::Draw, Outer::FastV1] {
         for q in [QuantSearch::Gain, QuantSearch::Hull] {
@@ -153,10 +175,10 @@ fn overrides_defaults_and_refusals() {
                 o.quant_search = q;
                 o.short_reservoir_draw = ShortReservoirDraw::Half;
             });
-            assert!(Encoder::new(c).is_ok());
+            assert!(encoder_new(c).is_ok());
         }
     }
-    assert!(Encoder::new(cfg(16_000, 1, 32, |o| {
+    assert!(encoder_new(cfg(16_000, 1, 32, |o| {
         o.short_reservoir_draw = ShortReservoirDraw::Half;
     }))
     .is_ok());
@@ -380,7 +402,11 @@ fn short_weight_split() {
         ShortBudgetWeight::W1_5,
         ShortBudgetWeight::W2_0,
     ] {
-        let c = cfg(fs, 2, 128, |o| o.short_budget_weight = w);
+        // E-94b: the unit log records the gain search's bits (before the final region search).
+        let c = cfg(fs, 2, 128, |o| {
+            o.short_budget_weight = w;
+            o.no_region_search = true;
+        });
         let (mp3, mut enc) = run(c, &pcm, Some(BlockMode::Forced(&SEQ)));
         let frames = enc.frame_log.clone();
         let coder = enc.coder_mut();
@@ -436,7 +462,7 @@ fn determinism_piece_sizes() {
     for piece in [1usize, 577, 4099] {
         let mut cc = c;
         cc.info_tag = InfoTagMode::Placeholder;
-        let mut enc = Encoder::new(cc).unwrap();
+        let mut enc = encoder_new(cc).unwrap();
         let mut out = Vec::new();
         for ch in pcm.chunks(piece) {
             enc.push(ch).unwrap();

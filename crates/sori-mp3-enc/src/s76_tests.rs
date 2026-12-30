@@ -11,6 +11,8 @@ use crate::{EncodeError, Encoder, EncoderConfig, Feature, InfoTagMode, RateMode}
 
 fn vbr(q: u8) -> EncoderConfig {
     let mut c = EncoderConfig::cbr(44_100, 2, 128);
+    // Task E-91: V2's all3 is a later default — these ES tests measure on the off path.
+    c.overrides.no_v2_all3 = true;
     c.mode = RateMode::Vbr { quality: q };
     c.info_tag = InfoTagMode::Placeholder;
     c
@@ -134,6 +136,8 @@ fn s76_setters() {
         Err(EncodeError::Unsupported(Feature::VbrRef))
     );
     let mut a = EncoderConfig::cbr(44_100, 2, 128);
+    // Task E-91: V2's all3 is a later default — these ES tests measure on the off path.
+    a.overrides.no_v2_all3 = true;
     a.mode = RateMode::Abr { kbps: 128 };
     let mut e = Encoder::new(a).unwrap();
     assert!(e.set_vbr_item_dl(1).is_err() && e.set_vbr_hf_keep(1024, 8000).is_err());

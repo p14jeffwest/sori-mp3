@@ -83,6 +83,7 @@ const DEFAULT: Overrides = Overrides {
     overflow_guard: None,
     #[cfg(feature = "experiments")]
     band_floor: None,
+    no_region_search: false,
     pm_cap: None,
     #[cfg(feature = "experiments")]
     pm_gate: None,
@@ -159,6 +160,13 @@ const DEFAULT: Overrides = Overrides {
     no_cbr_ms_corr: false,
     no_vbr_v1_gk: false,
     no_vbr_v4_gk: false,
+    no_hf21: false,
+    no_rescue: false,
+    no_v2_all3: false,
+    no_hf_keep: false,
+    no_short_dl: false,
+    no_c320_qc: false,
+    no_c320_s40: false,
     no_v1_light: false,
     no_v1_short_guard: false,
     #[cfg(feature = "experiments")]

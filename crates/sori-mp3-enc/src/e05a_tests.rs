@@ -21,7 +21,29 @@ use crate::e02_tests::{signals, snr, Rng};
 use crate::e04_tests::burst;
 use crate::encoder::{Capture, GranuleLog};
 use crate::rate::{self, FastGg, GgSearch, SlopeReuse, NMAX};
-use crate::stream::{encode_to_vec, Encoder, EncoderConfig, InfoTagMode, Overrides};
+use crate::stream::{Encoder, EncoderConfig, InfoTagMode, Overrides};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: crate::stream::EncoderConfig,
+    pcm: &[f32],
+) -> Result<alloc::vec::Vec<u8>, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    crate::stream::encode_to_vec(c, pcm)
+}
+
+/// Task E-94b (D-0487): [`crate::Encoder::new`] on this file's off path (as its
+/// `encode_to_vec`).
+fn encoder_new(mut c: crate::stream::EncoderConfig) -> Result<Encoder, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    Encoder::new(c)
+}
 
 fn stereo(x: &[f32]) -> Vec<f32> {
     x.iter()
@@ -99,7 +121,7 @@ fn run(
     pcm: &[f32],
     setup: impl FnOnce(&mut Encoder),
 ) -> (Vec<u8>, Vec<GranuleLog>, u64) {
-    let mut enc = Encoder::new(cfg).unwrap();
+    let mut enc = encoder_new(cfg).unwrap();
     setup(&mut enc);
     enc.push(pcm).unwrap();
     enc.flush().unwrap();
@@ -130,7 +152,9 @@ fn captures(per_item: usize) -> Vec<(Capture, usize)> {
             let mut cfg =
                 EncoderConfig::cbr(fs, nch, kbps).with_output_rate(crate::RateSelect::Input);
             cfg.overrides.block_switching = true;
-            let mut enc = Encoder::new(cfg).unwrap();
+            // E-94b: the properties below price with the fixed region rule (`rate_at`).
+            cfg.overrides.no_region_search = true;
+            let mut enc = encoder_new(cfg).unwrap();
             enc.coder_mut().capture = Some(Vec::new());
             enc.push(&pcm).unwrap();
             enc.flush().unwrap();
@@ -334,7 +358,7 @@ fn fast_output_deterministic_any_pieces() {
         for piece in [1usize, 577, 8195] {
             let mut c = cfg;
             c.info_tag = InfoTagMode::Placeholder;
-            let mut enc = Encoder::new(c).unwrap();
+            let mut enc = encoder_new(c).unwrap();
             let mut out = Vec::new();
             for c in pcm.chunks(piece * usize::from(nch)) {
                 enc.push(c).unwrap();
@@ -549,7 +573,7 @@ fn experiment_2_linear_vs_log_start() {
         let (mut n, mut w5, mut w10) = (0u64, [0u64; 2], [0u64; 2]);
         let mut errs: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         for (nch, x) in &pcm {
-            let mut enc = Encoder::new(
+            let mut enc = encoder_new(
                 EncoderConfig::cbr(fs, *nch, kbps).with_output_rate(crate::RateSelect::Input),
             )
             .unwrap();
@@ -653,7 +677,7 @@ fn diagnostic_limit_bound() {
         let (mut n, mut over, mut silent, mut budget_bound) = (0u64, 0u64, 0u64, 0u64);
         let mut steps: Vec<f64> = Vec::new();
         for (nch, x) in &pcm {
-            let mut enc = Encoder::new(
+            let mut enc = encoder_new(
                 EncoderConfig::cbr(fs, *nch, kbps).with_output_rate(crate::RateSelect::Input),
             )
             .unwrap();

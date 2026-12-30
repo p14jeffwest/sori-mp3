@@ -29,8 +29,30 @@ use crate::encoder::Quantiser;
 use crate::huffman::HuffPlan;
 use crate::iso_loop::{self, Call, Gr0, IsoParts, Logged, Stop, N_OUT};
 use crate::rate::{self, Analysed, Layout, MAX_BANDS};
-use crate::stream::{encode_to_vec, Encoder, EncoderConfig, Feature, InfoTagMode};
+use crate::stream::{Encoder, EncoderConfig, Feature, InfoTagMode};
 use crate::{EncodeError, GgSearch, HfHoleFill, MsStereo, QuantSearch, SfCap, SfRepr, SfSmooth};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: crate::stream::EncoderConfig,
+    pcm: &[f32],
+) -> Result<alloc::vec::Vec<u8>, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    crate::stream::encode_to_vec(c, pcm)
+}
+
+/// Task E-94b (D-0487): [`crate::Encoder::new`] on this file's off path (as its
+/// `encode_to_vec`).
+fn encoder_new(mut c: crate::stream::EncoderConfig) -> Result<Encoder, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    Encoder::new(c)
+}
 
 mod toy;
 
@@ -686,7 +708,7 @@ fn deterministic() {
         for step in [1usize, 577, 8195] {
             let mut c = c;
             c.info_tag = InfoTagMode::Placeholder;
-            let mut e = Encoder::new(c).unwrap();
+            let mut e = encoder_new(c).unwrap();
             let mut out = Vec::new();
             for part in pcm.chunks(step * usize::from(nch)) {
                 e.push(part).unwrap();
@@ -706,11 +728,11 @@ fn deterministic() {
 fn refused() {
     let un = |f| Some(EncodeError::Unsupported(f));
     let iso = |fs: u32| cfg(fs, 2, 64, IsoParts::Full, false);
-    assert_eq!(Encoder::new(iso(24_000)).err(), un(Feature::IsoLoopLsf));
-    assert_eq!(Encoder::new(iso(22_050)).err(), un(Feature::IsoLoopLsf));
+    assert_eq!(encoder_new(iso(24_000)).err(), un(Feature::IsoLoopLsf));
+    assert_eq!(encoder_new(iso(22_050)).err(), un(Feature::IsoLoopLsf));
     let mut c = iso(44_100);
     c.overrides.quantiser = Quantiser::Flat;
-    assert_eq!(Encoder::new(c).err(), un(Feature::IsoLoopFlat));
+    assert_eq!(encoder_new(c).err(), un(Feature::IsoLoopFlat));
     let flags: [&dyn Fn(&mut EncoderConfig); 5] = [
         &|c| c.overrides.sf_repr = SfRepr::Bits,
         &|c| c.overrides.sf_smooth = SfSmooth::Equal,
@@ -722,16 +744,16 @@ fn refused() {
         for parts in [IsoParts::Full, IsoParts::Core] {
             let mut c = cfg(44_100, 2, 128, parts, false);
             f(&mut c);
-            assert_eq!(Encoder::new(c).err(), un(Feature::IsoLoopFlags), "flag {k}");
+            assert_eq!(encoder_new(c).err(), un(Feature::IsoLoopFlags), "flag {k}");
         }
     }
     // The same flags without `IsoLoop` are fine; `IsoLoop` alone too.
     for f in flags {
         let mut c = EncoderConfig::cbr(44_100, 2, 128).with_output_rate(crate::RateSelect::Input);
         f(&mut c);
-        assert!(Encoder::new(c).is_ok());
+        assert!(encoder_new(c).is_ok());
     }
-    assert!(Encoder::new(iso(44_100)).is_ok());
+    assert!(encoder_new(iso(44_100)).is_ok());
     assert_eq!(
         EncoderConfig::cbr(44_100, 2, 128)
             .with_output_rate(crate::RateSelect::Input)
@@ -812,7 +834,7 @@ fn report_run(
     c.info_tag = InfoTagMode::Placeholder;
     let t = std::time::Instant::now();
     log_on();
-    let mut e = Encoder::new(c).unwrap();
+    let mut e = encoder_new(c).unwrap();
     let mut out = Vec::new();
     e.push(pcm).unwrap();
     e.flush().unwrap();

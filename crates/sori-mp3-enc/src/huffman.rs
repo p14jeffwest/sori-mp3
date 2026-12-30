@@ -566,6 +566,229 @@ pub fn plan_block(is: &[i32; 576], sfb_row: usize, block: BlockType) -> Option<H
     Some(p)
 }
 
+/// Task E-94: the code length of cell `16·x + y` (`x, y ≤ 15`) in each of the 13
+/// [`SMALL_TABLES`] (0 where the table cannot code it — never priced then), in table 16 and in
+/// table 24 (cell 15 = the escape), and a 0 — one 16-byte row per cell, so a pair prices every
+/// table with one row add.
+static CELL_LEN: [[u8; 16]; 256] = {
+    let mut out = [[0u8; 16]; 256];
+    let mut k = 0;
+    while k < 15 {
+        let t = if k < 13 {
+            SMALL_TABLES[k]
+        } else if k == 13 {
+            16
+        } else {
+            24
+        };
+        let ylen = YLEN[t] as usize;
+        let Some(codes) = big_value_codes(t) else {
+            panic!("missing table");
+        };
+        let mut x = 0;
+        while x < ylen && x < 16 {
+            let mut y = 0;
+            while y < ylen && y < 16 {
+                out[x * 16 + y][k] = codes[x * ylen + y].0;
+                y += 1;
+            }
+            x += 1;
+        }
+        k += 1;
+    }
+    out
+};
+
+/// Task E-94: the first of [`SMALL_TABLES`] that codes magnitude `m ≤ 15` (`xlen > m`).
+#[allow(clippy::cast_possible_truncation)] // < 13
+const SMALL_FROM: [u8; 16] = {
+    let mut out = [0u8; 16];
+    let mut m = 0;
+    while m < 16 {
+        let mut k = 0;
+        while k < SMALL_TABLES.len() && YLEN[SMALL_TABLES[k]] as usize <= m {
+            k += 1;
+        }
+        out[m] = k as u8;
+        m += 1;
+    }
+    out
+};
+
+/// Task E-94 (R-57 ②, D-0484): a long granule's Huffman plan with the region split of fewest
+/// big-values bits — [`plan_block`] refined by [`refine_regions`]. `None` above 8206.
+#[cfg_attr(not(test), allow(dead_code))] // the encoder refines its own plans
+pub fn plan_search(is: &[i32; 576], sfb_row: usize) -> Option<HuffPlan> {
+    plan_block(is, sfb_row, BlockType::Normal).map(|p| refine_regions(is, sfb_row, p))
+}
+
+/// Task E-94: `fixed` (a long plan of `is`, any split) with the region split of fewest
+/// big-values bits — every `region0_count ∈ 0..=15` × `region1_count ∈ 0..=7` (128 splits;
+/// 11172-3 2.4.2.7 lets a `block_type` 0 granule send any), each region with
+/// [`choose_table`]'s table (the same rule and ties as [`plan_block`]), priced from per-band
+/// prefix sums. Ties keep the fixed rule's split (08 §5.3), then the smaller
+/// `region0_count`, then `region1_count` — deterministic, and the same plan whatever split
+/// `fixed` had. The values and the count1 part are `fixed`'s: only the two region edges and
+/// the tables move, so the decoded values are the same and `bits` is never more.
+#[allow(
+    clippy::cast_possible_truncation, // counts ≤ 15, tables < 32
+    clippy::needless_range_loop,      // bands index several prefix arrays
+    clippy::many_single_char_names,   // a, b, m, e, s of 08 §5.3–§5.4
+    clippy::too_many_lines            // the band sums, the regions, the 128 splits
+)]
+pub fn refine_regions(is: &[i32; 576], sfb_row: usize, fixed: HuffPlan) -> HuffPlan {
+    let mut p = fixed;
+    let end = 2 * usize::from(p.big_values);
+    let long = &SFB_LONG[sfb_row];
+    let n = (0..23).find(|&j| usize::from(long[j]) >= end).unwrap_or(22);
+    // One band or none: every split codes the same lines with the same table.
+    if n <= 1 || p.block != BlockType::Normal {
+        return p;
+    }
+    // Per band (lines `[long[j], min(long[j+1], end))`): prefix sums of the code-length bits
+    // of every table ([`CELL_LEN`]: the 13 small tables — valid where the band's max fits
+    // them —, 16 and 24 with the escape cell 15), of sign bits and of escapes; the band maxima.
+    let mut pre = [[0u16; 16]; 23];
+    let (mut sg, mut esc) = ([0u32; 23], [0u32; 23]);
+    let mut mx = [0u32; 22];
+    // Prefix sums of each band's cheapest bits with its signs: `lb[b] − lb[a]` never exceeds
+    // what region `[a, b)` costs (its table codes every band, at no less than their minimum —
+    // a region of zeros only costs 0 when its bands' minima are 0 too).
+    let mut lb = [0u32; 23];
+    for j in 0..n {
+        let lo = usize::from(long[j]);
+        let hi = usize::from(long[j + 1]).min(end);
+        let (mut s, mut e, mut m) = (0u32, 0u32, 0u32);
+        let mut acc = pre[j];
+        for q in is[lo..hi].chunks_exact(2) {
+            let (ax, ay) = (q[0].unsigned_abs(), q[1].unsigned_abs());
+            m = m.max(ax).max(ay);
+            s += u32::from(ax != 0) + u32::from(ay != 0);
+            e += u32::from(ax >= 15) + u32::from(ay >= 15);
+            let row = &CELL_LEN[ax.min(15) as usize * 16 + ay.min(15) as usize];
+            for k in 0..16 {
+                acc[k] += u16::from(row[k]);
+            }
+        }
+        // The band's cheapest code bits over the tables that code it (a lower bound of its
+        // share in any region): small tables from `xlen > m`, or 16 / 24 with their linbits.
+        // (A band of a linbits region may cost less there than in any small table: 16 and 24
+        // with their fewest linbits count for every band.)
+        let band_min = if m == 0 {
+            0
+        } else {
+            let need = (u32::BITS - m.saturating_sub(15).leading_zeros()).max(1);
+            let l16 = (16..24)
+                .find(|&t| u32::from(LINBITS[t]) >= need)
+                .unwrap_or(23);
+            let l24 = (24..32)
+                .find(|&t| u32::from(LINBITS[t]) >= need)
+                .unwrap_or(31);
+            let lin = (u32::from(acc[13] - pre[j][13]) + e * u32::from(LINBITS[l16]))
+                .min(u32::from(acc[14] - pre[j][14]) + e * u32::from(LINBITS[l24]));
+            if m <= 15 {
+                (usize::from(SMALL_FROM[m as usize])..13)
+                    .map(|k| u32::from(acc[k] - pre[j][k]))
+                    .fold(lin, u32::min)
+            } else {
+                lin
+            }
+        };
+        pre[j + 1] = acc;
+        mx[j] = m;
+        sg[j + 1] = sg[j] + s;
+        esc[j + 1] = esc[j] + e;
+        lb[j + 1] = lb[j] + band_min + s;
+    }
+    // Bands `[a, b)` with maximum `m`: (table, bits) of `choose_table` on their lines.
+    let region = |a: usize, b: usize, m: u32| -> (u8, u32) {
+        if a >= b || m == 0 {
+            return (0, 0);
+        }
+        let signs = sg[b] - sg[a];
+        if m <= 15 {
+            let mut best: (usize, u32) = (0, u32::MAX);
+            for k in usize::from(SMALL_FROM[m as usize])..13 {
+                let bits = u32::from(pre[b][k] - pre[a][k]) + signs;
+                if bits < best.1 {
+                    best = (SMALL_TABLES[k], bits);
+                }
+            }
+            (best.0 as u8, best.1)
+        } else {
+            let need = u32::BITS - (m - 15).leading_zeros();
+            let t1 = (16..24)
+                .find(|&t| u32::from(LINBITS[t]) >= need)
+                .unwrap_or(23);
+            let t2 = (24..32)
+                .find(|&t| u32::from(LINBITS[t]) >= need)
+                .unwrap_or(31);
+            let e = esc[b] - esc[a];
+            let b1 = u32::from(pre[b][13] - pre[a][13]) + signs + e * u32::from(LINBITS[t1]);
+            let b2 = u32::from(pre[b][14] - pre[a][14]) + signs + e * u32::from(LINBITS[t2]);
+            if b2 < b1 {
+                (t2 as u8, b2)
+            } else {
+                (t1 as u8, b1)
+            }
+        }
+    };
+    // Region 0 `[0, a)` for every `a`, region 2 `[b, n)` for every `b` (each once).
+    let mut head = [(0u8, 0u32); 23];
+    let mut tail = [(0u8, 0u32); 23];
+    let mut m = 0u32;
+    for a in 1..=n {
+        m = m.max(mx[a - 1]);
+        head[a] = region(0, a, m);
+    }
+    m = 0;
+    for b in (0..n).rev() {
+        m = m.max(mx[b]);
+        tail[b] = region(b, n, m);
+    }
+    let split = |r0: u8, r1: u8| -> (u32, [u8; 3]) {
+        let a = (usize::from(r0) + 1).min(n);
+        let b = (usize::from(r0) + usize::from(r1) + 2).min(n);
+        let mid_m = mx[a..b].iter().copied().max().unwrap_or(0);
+        let (x, y, z) = (head[a], region(a, b, mid_m), tail[b]);
+        (x.1 + y.1 + z.1, [x.0, y.0, z.0])
+    };
+    // `p`'s own split (what its `bits` counted) and the fixed rule's, which wins ties.
+    let (cost0, ts) = split(p.region0_count, p.region1_count);
+    debug_assert_eq!(ts, p.table_select);
+    let (f0, f1) = region_counts(end, sfb_row);
+    let (cf, tf) = split(f0, f1);
+    let mut best = (cf, f0, f1, tf);
+    // Splits past `n` bands repeat a clamped one: `r0 + 1 ≤ n`, `r0 + r1 + 2 ≤ n + 1`.
+    // Region 1 grows band by band (its maximum kept); a split whose regions 0 and 2 with
+    // region 1's lower bound already cost no less than the best is not priced (ties lose).
+    for r0 in 0..16u8.min(n as u8) {
+        let a = usize::from(r0) + 1;
+        let mut m = 0u32;
+        for r1 in 0..8u8 {
+            let b = a + usize::from(r1) + 1;
+            if b > n + 1 {
+                break;
+            }
+            let b = b.min(n);
+            m = m.max(mx[b - 1]);
+            if head[a].1 + tail[b].1 + (lb[b] - lb[a]) >= best.0 {
+                continue;
+            }
+            let y = region(a, b, m);
+            let c = head[a].1 + y.1 + tail[b].1;
+            if c < best.0 {
+                best = (c, r0, r1, [head[a].0, y.0, tail[b].0]);
+            }
+        }
+    }
+    p.bits = p.bits - cost0 + best.0;
+    p.region0_count = best.1;
+    p.region1_count = best.2;
+    p.table_select = best.3;
+    p
+}
+
 /// The 29 big-values tables of 09 §3.5 (`table_select` values that exist; 0 handled apart).
 const ALL_TABLES: [usize; 29] = [
     1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,

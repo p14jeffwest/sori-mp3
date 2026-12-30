@@ -11,7 +11,7 @@ apps, app-store builds, firmware, statically linked or WebAssembly products, and
 The copyright holder alone owns the code (no outside contributions are accepted), so they
 can grant such a license.
 
-Contact: sori@gopang.app
+Contact: contact@rustysoft.dev
 
 The decoder crates (`sori-mp3-core`, `sori-mp3-dec`) are MIT OR Apache-2.0 and need no
 commercial license.
@@ -24,7 +24,7 @@ GPL로 공개) 따로 필요한 것은 없다.
 앱, 앱스토어 빌드, 펌웨어, 정적 링크·WebAssembly 제품 등 — 상용 라이선스가 필요하다. 코드의
 저작권은 저작권자 한 사람에게만 있어(외부 기여를 받지 않음) 그런 라이선스를 줄 수 있다.
 
-연락: sori@gopang.app
+연락: contact@rustysoft.dev
 
 디코더 크레이트(`sori-mp3-core`, `sori-mp3-dec`)는 MIT OR Apache-2.0이라 상용 라이선스가
 필요 없다.

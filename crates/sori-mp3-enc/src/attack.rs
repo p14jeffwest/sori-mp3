@@ -183,6 +183,21 @@ pub struct AttackInfo {
     pub gate_post_hf: f32,
     /// C29: the same pre sum over the subbands `≥ hf_sb` only (0 when off).
     pub gate_pre_hf: f32,
+    /// S-99 C103 (14 §2.4.16): the most band groups that rose at one slot of the granule
+    /// over their own quiet before ([`Detector::set_band_rise`]; 0 when off).
+    pub band_count: u8,
+    /// C103: the first slot (in the granule) with `band_count` groups risen.
+    pub band_slot: u8,
+    /// S-115 (design 11 §2.6.14): `[post, pre, post_hf, pre_hf]` of the (b2) gate anchored at
+    /// the onset itself — the same as the four fields above unless C116 moved the anchor.
+    pub onset_gate: [f32; 4],
+    /// S-122 C120 (11 §2.6.16): the first slot `6k` (k = 1, 2) of the granule's own short-block
+    /// energies whose sum rose more than the set ratio over the sub-block before it, that one
+    /// not silent ([`Detector::set_sub_rise`]; `None` when off or nothing rose).
+    pub sub_slot: Option<u8>,
+    /// S-127 (11 §2.6.17): the largest `E_k / E_{k−1}` (k = 1, 2, the block before sounding)
+    /// of the same short-block sums — measured whenever the C120 leg is on (0 otherwise).
+    pub sub_peak: f32,
 }
 
 impl AttackInfo {
@@ -196,6 +211,11 @@ impl AttackInfo {
         gate_pre: 0.0,
         gate_post_hf: 0.0,
         gate_pre_hf: 0.0,
+        band_count: 0,
+        band_slot: 0,
+        onset_gate: [0.0; 4],
+        sub_slot: None,
+        sub_peak: 0.0,
     };
 
     /// The (b2) gate (11 §2.6.2): `ρ_det > T` as `post > T·pre`; a silent pre window
@@ -236,8 +256,9 @@ struct Group {
 /// Per-granule accumulation until the granule is final.
 #[derive(Debug, Clone, Copy)]
 struct Acc {
-    /// First onset slot (global) assigned to this granule, with `r*`, `φ*` of its group.
-    onset: Option<(u64, f32, f32)>,
+    /// First onset slot (global) assigned to this granule, with `r*`, `φ*` and the first
+    /// candidate slot `j0` of its group.
+    onset: Option<(u64, f32, f32, u64)>,
     /// Largest `r_t` in the granule (first on ties), `φ_t` and the global slot there.
     max_r: f32,
     phi_at_max: f32,
@@ -256,6 +277,33 @@ impl Acc {
 /// Slots of unweighted energy `u_t` kept for the (b2) windows (11 §2.6.2: 64 suffice).
 const U_RING: usize = 64;
 
+/// S-99 C103 (14 §2.4.16): band groups of the 32 subbands — single subbands up to 4, then
+/// pairs, fours and eights (≈ log spacing).
+#[cfg(feature = "experiments")]
+pub const BAND_GROUPS: usize = 10;
+/// C103: the group of each subband.
+#[cfg(feature = "experiments")]
+const BAND_OF: [u8; 32] = [
+    0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+];
+/// C103: slots of the short window after the slot (3 slots ≈ 2 ms at 48 kHz).
+#[cfg(feature = "experiments")]
+pub const BAND_POST: u64 = 3;
+/// C103: a group counts only when it holds at least this share of the window's energy
+/// (−30 dB — a group of the floor alone does not count).
+#[cfg(feature = "experiments")]
+pub const BAND_SHARE: f32 = 1e-3;
+
+/// `10^(db/10)` without `libm` (integer dB, repeated `10^(1/10)` steps). Task E-97: both
+/// builds (CBR 320's (b2) gate at 12 dB).
+pub(crate) fn libm_free_db(db: u8) -> f32 {
+    let mut v = 1.0f32;
+    for _ in 0..db {
+        v *= 1.258_925_4;
+    }
+    v
+}
+
 /// Detector state of one channel (design 11 §2.2).
 #[derive(Debug, Clone)]
 pub struct Detector {
@@ -264,6 +312,21 @@ pub struct Detector {
     u: [f32; U_RING],
     /// C29: `Σ_{s ≥ hf_sb} S_s[t]²` of the same slots (all 0 when `hf_sb = 0`).
     uh: [f32; U_RING],
+    /// S-99 C103: the band-group energies of the same slots and the rise threshold (linear
+    /// power ratio), `None` off.
+    #[cfg(feature = "experiments")]
+    band: Option<(f32, [[f32; BAND_GROUPS]; U_RING])>,
+    /// S-122 C120: the sub-block rise ratio (linear), `None` off.
+    #[cfg(feature = "experiments")]
+    sub_rise: Option<f32>,
+    /// S-112 C116 (design 11 §2.6.13): the (b2) anchor of an onset moves back to
+    /// `max(onset − k, j0)` (`j0` the attack's first candidate slot); 0 = the onset itself.
+    gate_back: u8,
+    /// S-117 (design 11 §2.6.16): extra (b2) pre windows for an onset — bit 0 M1 (the head
+    /// of the block's own MDCT window), bit 1 M2 (the pre window half a window earlier); the
+    /// smallest pre sum (the largest ratio) is used. 0 = off.
+    #[cfg(feature = "experiments")]
+    pre_alt: u8,
     bg: f32,
     prev: [f32; 32],
     hold: u32,
@@ -317,6 +380,13 @@ impl Detector {
             cfg,
             u: [0.0; U_RING],
             uh: [0.0; U_RING],
+            #[cfg(feature = "experiments")]
+            band: None,
+            #[cfg(feature = "experiments")]
+            sub_rise: None,
+            gate_back: 0,
+            #[cfg(feature = "experiments")]
+            pre_alt: 0,
             bg: E_MIN,
             prev: [0.0; 32],
             hold: 0,
@@ -332,10 +402,10 @@ impl Detector {
     }
 
     /// Run one slot (design 11 §2.2) and the onset grouping (§2.3). Returns the measures
-    /// and, when a refinement window closes, the refined onset `(slot, r_{j0}, φ_{j0})`.
+    /// and, when a refinement window closes, the refined onset `(slot, r_{j0}, φ_{j0}, j0)`.
     #[allow(clippy::many_single_char_names)] // design 11 §2.2 names
     #[allow(clippy::too_many_lines)] // one slot of 11 §2.2–§2.3 with the C29 high-band sum
-    pub fn slot(&mut self, s: &[f32; 32]) -> (SlotMeasure, Option<(u64, f32, f32)>) {
+    pub fn slot(&mut self, s: &[f32; 32]) -> (SlotMeasure, Option<(u64, f32, f32, u64)>) {
         let t = self.t;
         let mut e = 0.0f32;
         let mut f = 0.0f32;
@@ -387,6 +457,15 @@ impl Detector {
             self.u[(t % U_RING as u64) as usize] = u;
             self.uh[(t % U_RING as u64) as usize] = uh;
         }
+        #[cfg(feature = "experiments")]
+        if let Some((_, ring)) = &mut self.band {
+            #[allow(clippy::cast_possible_truncation)] // t % 64
+            let row = &mut ring[(t % U_RING as u64) as usize];
+            *row = [0.0; BAND_GROUPS];
+            for (sb, &v) in s.iter().enumerate() {
+                row[usize::from(BAND_OF[sb])] += v * v;
+            }
+        }
         self.t += 1;
 
         // Correction 2 (D-0060 ①): onset = flux maximum in [j0, j0 + LOOK] (first on ties);
@@ -431,7 +510,7 @@ impl Detector {
                         g.j0 + k as u64
                     }
                 };
-                closed = Some((onset, g.r0, g.phi0));
+                closed = Some((onset, g.r0, g.phi0, g.j0));
                 self.group = None;
             }
         }
@@ -469,12 +548,12 @@ impl Detector {
                 cur.phi_at_max = m.phi;
                 cur.max_t = self.t - 1;
             }
-            if let Some((on, r0, phi0)) = closed {
+            if let Some((on, r0, phi0, j0)) = closed {
                 // The onset belongs to the granule it falls in: g − 1 or g (≥ j0).
                 let k = usize::from(on / 18 == g);
                 debug_assert!(on / 18 + 1 >= g);
                 if self.acc[k].onset.is_none() {
-                    self.acc[k].onset = Some((on, r0, phi0));
+                    self.acc[k].onset = Some((on, r0, phi0, j0));
                 }
             }
         }
@@ -483,27 +562,227 @@ impl Detector {
             let a = &self.acc[0];
             let base = 18 * (g - 1);
             let (onset, r, phi, o) = match a.onset {
-                Some((on, r0, phi0)) => (Some(on), r0, phi0, on),
+                Some((on, r0, phi0, j0)) => {
+                    // S-112 C116: the gate anchor back towards the first candidate (task E-96:
+                    // both builds, CBR 320's default).
+                    let o = on.saturating_sub(u64::from(self.gate_back)).max(j0);
+                    (Some(on), r0, phi0, o)
+                }
                 None => (None, a.max_r.max(0.0), a.phi_at_max, a.max_t),
             };
-            let (post, pre) = self.gate_sums(&self.u, o);
-            let (post_hf, pre_hf) = if self.cfg.hf_sb > 0 {
+            #[allow(unused_mut)] // S-117 lowers `pre` with `experiments`
+            let (post, mut pre) = self.gate_sums(&self.u, o);
+            #[allow(unused_mut)]
+            let (post_hf, mut pre_hf) = if self.cfg.hf_sb > 0 {
                 self.gate_sums(&self.uh, o)
             } else {
                 (0.0, 0.0)
             };
+            // S-117 M1·M2: other pre windows of the same onset, the smallest sum wins.
+            #[cfg(feature = "experiments")]
+            if self.pre_alt != 0 && onset.is_some() {
+                for (lo, hi) in self.pre_alt_windows(base, o) {
+                    pre = pre.min(self.ring_sum(&self.u, lo, hi));
+                    if self.cfg.hf_sb > 0 {
+                        pre_hf = pre_hf.min(self.ring_sum(&self.uh, lo, hi));
+                    }
+                }
+            }
+            // S-115: the gate at the onset itself, when C116 moved the anchor away from it.
+            let onset_gate = match onset {
+                Some(on) if on != o => {
+                    let (p0, q0) = self.gate_sums(&self.u, on);
+                    let (p1, q1) = if self.cfg.hf_sb > 0 {
+                        self.gate_sums(&self.uh, on)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    [p0, q0, p1, q1]
+                }
+                _ => [post, pre, post_hf, pre_hf],
+            };
+            #[cfg(feature = "experiments")]
+            let (band_count, band_slot) = self.band_rise(base);
+            #[cfg(not(feature = "experiments"))]
+            let (band_count, band_slot) = (0, 0);
+            #[cfg(feature = "experiments")]
+            let (sub_slot, sub_peak) = self
+                .sub_rise
+                .map_or((None, 0.0), |th| self.sub_rise_slot(base, th));
+            #[cfg(not(feature = "experiments"))]
+            let (sub_slot, sub_peak) = (None, 0.0);
             #[allow(clippy::cast_possible_truncation)] // < 18
             AttackInfo {
+                band_count,
+                band_slot,
                 onset: onset.map(|on| (on - base) as u8),
                 r,
                 phi,
-                anchor: (o - base) as u8,
+                anchor: o.saturating_sub(base) as u8,
                 gate_post: post,
                 gate_pre: pre,
                 gate_post_hf: post_hf,
                 gate_pre_hf: pre_hf,
+                onset_gate,
+                sub_slot,
+                sub_peak,
             }
         })
+    }
+
+    /// S-112 C116 (design 11 §2.6.13): the (b2) gate of a granule with an onset `j*` sums
+    /// its windows around `o = max(j* − k, j0)` instead of `j*` — `j0` the attack's first
+    /// candidate slot (the refinement window `[j0, j0 + LOOK]` puts `j*` up to 8 slots
+    /// after it, and a pre window `[o − D − N_pre, o − D)` that far on holds the attack's
+    /// own rise). `k` 0 = off, `LOOK` = always `j0`. Task E-96: both builds (CBR 320's
+    /// default `k` 4).
+    pub fn set_gate_back(&mut self, k: u8) {
+        self.gate_back = k;
+    }
+
+    /// S-117 (design 11 §2.6.16): extra (b2) pre windows for a granule with an onset —
+    /// `mask` bit 0 **M1** `[w0, min(w0 + N_pre, o − D))` with `w0` the first slot of the
+    /// block's own long MDCT window (the granule before), bit 1 **M2** the pre window moved
+    /// half its length earlier, `[o − D − N_pre − h, o − D − h)`, `h = N_pre / 2`. The gate
+    /// takes the smallest pre sum. Post window, onset, z and path unchanged. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    pub fn set_pre_alt(&mut self, mask: u8) {
+        self.pre_alt = mask & 3;
+    }
+
+    /// S-117: the enabled extra pre windows `[lo, hi)` (global slots) of the granule starting
+    /// at `base` with anchor `o`; empty windows are left out.
+    #[cfg(feature = "experiments")]
+    pub(crate) fn pre_alt_windows(&self, base: u64, o: u64) -> impl Iterator<Item = (u64, u64)> {
+        let (n_pre, _, d) = self.cfg.gate_slots;
+        let (n_pre, d) = (u64::from(n_pre), u64::from(d));
+        let end = o.saturating_sub(d);
+        let w0 = base.saturating_sub(18);
+        let m1 = (w0, (w0 + n_pre).min(end));
+        let h = n_pre / 2;
+        let m2 = (end.saturating_sub(n_pre + h), end.saturating_sub(h));
+        [
+            (self.pre_alt & 1 != 0).then_some(m1),
+            (self.pre_alt & 2 != 0).then_some(m2),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&(lo, hi)| lo < hi)
+    }
+
+    /// S-117: `Σ_{t ∈ [lo, hi)} ring[t]`, slot-ascending (every slot is in the ring).
+    #[cfg(feature = "experiments")]
+    fn ring_sum(&self, ring: &[f32; U_RING], lo: u64, hi: u64) -> f32 {
+        let mut sum = 0.0f32;
+        for t in lo..hi {
+            debug_assert!(t < self.t && self.t - t <= U_RING as u64);
+            #[allow(clippy::cast_possible_truncation)] // t % 64
+            {
+                sum += ring[(t % U_RING as u64) as usize];
+            }
+        }
+        sum
+    }
+
+    /// S-127: whether the C120 measure is on. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    pub fn sub_rise_on(&self) -> bool {
+        self.sub_rise.is_some()
+    }
+
+    /// S-122 C120 (design 11 §2.6.16): turn the sub-block rise measure on — `db` (3…30) the
+    /// rise of one short block's slot energy over the one before it inside the granule. Only
+    /// with `experiments`.
+    #[cfg(feature = "experiments")]
+    pub fn set_sub_rise(&mut self, db: u8) {
+        self.sub_rise = Some(libm_free_db(db));
+    }
+
+    /// C120: over the granule starting at global slot `base`, the three short-block sums
+    /// `E_k = Σ_{t=6k}^{6k+5} u_t`; the first `6k` (k = 1, 2) with `E_{k−1} > 6·E_MIN` (a
+    /// sounding block, the ring of what came before) and `E_k > T·E_{k−1}`. Only the granule's
+    /// own slots — nothing before or after it.
+    #[cfg(feature = "experiments")]
+    /// Also returns the largest ratio `E_k / E_{k−1}` over the sounding `k` (S-127, 0 if none).
+    fn sub_rise_slot(&self, base: u64, th: f32) -> (Option<u8>, f32) {
+        let e = |k: u64| self.ring_sum(&self.u, base + 6 * k, base + 6 * k + 6);
+        let mut prev = e(0);
+        let (mut slot, mut peak) = (None, 0.0f32);
+        for k in 1..3u64 {
+            let cur = e(k);
+            if prev > 6.0 * E_MIN {
+                peak = peak.max(cur / prev);
+                if slot.is_none() && cur > th * prev {
+                    #[allow(clippy::cast_possible_truncation)] // 6 or 12
+                    {
+                        slot = Some(6 * k as u8);
+                    }
+                }
+            }
+            prev = cur;
+        }
+        (slot, peak)
+    }
+
+    /// S-99 C103 (design 14 §2.4.16): turn the band-rise measure on — each band group's
+    /// short-window energy (`BAND_POST` slots) against its own mean over the (b2) pre window
+    /// before it; `db` the rise threshold (1…40 dB). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    pub fn set_band_rise(&mut self, db: u8) {
+        let lin = libm_free_db(db);
+        self.band = Some((lin, [[0.0; BAND_GROUPS]; U_RING]));
+    }
+
+    /// C103: `(count, slot)` — over the slots `t` of the granule starting at global slot
+    /// `base`, the most groups `b` with `P_b(t) > T·Q_b(t)` and `P_b(t) ≥ BAND_SHARE·ΣP(t)`,
+    /// where `P_b(t)` is the mean of `[t, t + BAND_POST)` and `Q_b(t)` the mean of the (b2)
+    /// pre window `[t − D − N_pre, t − D)` (a silent `Q_b` counts when `P_b > 0`); the first
+    /// slot on ties. Called when the next granule is complete (`t + BAND_POST` is in).
+    #[cfg(feature = "experiments")]
+    fn band_rise(&self, base: u64) -> (u8, u8) {
+        let Some((th, ring)) = &self.band else {
+            return (0, 0);
+        };
+        let (n_pre, _, gap) = self.cfg.gate_slots;
+        let at = |t: u64| {
+            #[allow(clippy::cast_possible_truncation)] // t % 64
+            &ring[(t % U_RING as u64) as usize]
+        };
+        let mut best = (0u8, 0u8);
+        for j in 0..18u64 {
+            let t = base + j;
+            let mut post = [0.0f32; BAND_GROUPS];
+            for slot in t..t + BAND_POST {
+                for (p, v) in post.iter_mut().zip(at(slot)) {
+                    *p += v;
+                }
+            }
+            let mut pre = [0.0f32; BAND_GROUPS];
+            let hi = t.saturating_sub(u64::from(gap));
+            let lo = t.saturating_sub(u64::from(gap) + u64::from(n_pre));
+            for slot in lo..hi {
+                for (p, v) in pre.iter_mut().zip(at(slot)) {
+                    *p += v;
+                }
+            }
+            let total: f32 = post.iter().sum();
+            #[allow(clippy::cast_precision_loss)] // small counts
+            let (wp, wq) = (BAND_POST as f32, (hi - lo).max(1) as f32);
+            let mut count = 0u8;
+            for b in 0..BAND_GROUPS {
+                let p = post[b] / wp;
+                let q = pre[b] / wq;
+                if post[b] > 0.0 && post[b] >= BAND_SHARE * total && p > th * q {
+                    count += 1;
+                }
+            }
+            #[allow(clippy::cast_possible_truncation)] // < 18
+            if count > best.0 {
+                best = (count, j as u8);
+            }
+        }
+        best
     }
 
     /// (b2) window sums around the global slot `o` (11 §2.6.2), slot-ascending: `post` over

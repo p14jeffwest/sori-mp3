@@ -19,9 +19,22 @@ use e09a::md5;
 use sig::Kind;
 // E-51: the tables before E-51 (the off path `no_vbr_t155`; `e51_vbr_t155` checks the new ones).
 use sori_mp3_enc::lab::{
-    encode_to_vec, EncoderConfig, RateMode, L_V_E47, L_V_E50 as L_V, L_V_MONO_E50 as L_V_MONO,
-    SEG_V7_OFF, SEG_V_E50 as SEG_V,
+    EncoderConfig, RateMode, L_V_E47, L_V_E50 as L_V, L_V_MONO_E50 as L_V_MONO, SEG_V7_OFF,
+    SEG_V_E50 as SEG_V,
 };
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
 
 const SECS: f32 = 2.0;
 const KINDS: [Kind; 2] = [Kind::Wide, Kind::Clicks];

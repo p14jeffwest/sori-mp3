@@ -27,12 +27,22 @@ use sig::{mono, Mono};
 use sori_mp3_core::{FrameIter, InfoTag};
 use sori_mp3_dec::stream::{decode_all, DecoderOptions, Trim};
 use sori_mp3_enc::{
-    lab::{
-        encode_to_vec, EncoderConfig, InfoTagMode, LsfQuant, Preset, RateMode, RateSelect,
-        RateTable,
-    },
+    lab::{EncoderConfig, InfoTagMode, LsfQuant, Preset, RateMode, RateSelect, RateTable},
     EncodeError, Encoder,
 };
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
 
 const SINE: Mono = Mono::Sine;
 const NOISE: Mono = Mono::Noise;
@@ -319,6 +329,9 @@ fn out_of_segment_defaults_unchanged() {
     for mode in [RateMode::Abr { kbps: 32 }, RateMode::Vbr { quality: 0 }] {
         let mut c = seg(44_100);
         c.mode = mode;
+        // Task E-93 (D-0475): V0's C74 hold rides on the rate table (`on_c7x_path`) — this
+        // probe is the table's, on the hold's off path.
+        c.overrides.no_hf_keep = true;
         let mut off = c;
         off.overrides.rate_table = RateTable::Off;
         // VBR encodes since E-11a; E-11b keys it on `SEG_V` — V0's 224 row has no bundle
@@ -435,8 +448,12 @@ fn deterministic_across_push_chunks() {
             let mut c = seg(fs);
             c.info_tag = InfoTagMode::None;
             let x = pcm(&c, s);
-            let whole = encode_to_vec(c, &x).unwrap();
-            assert_eq!(whole, encode_to_vec(c, &x).unwrap(), "{fs}: two runs");
+            let whole = sori_mp3_enc::lab::encode_to_vec(c, &x).unwrap();
+            assert_eq!(
+                whole,
+                sori_mp3_enc::lab::encode_to_vec(c, &x).unwrap(),
+                "{fs}: two runs"
+            );
             for chunk in [1usize, 577, 8195] {
                 let mut e = Encoder::new(c).unwrap();
                 let mut out = Vec::new();

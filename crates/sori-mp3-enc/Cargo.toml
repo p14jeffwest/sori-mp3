@@ -4,8 +4,9 @@ description = "Pure-Rust MP3 (MPEG-1/2 Layer III) encoder: CBR, ABR and VBR, gap
 # Task E-76 (API.md §5.1 E-d): the encoder leaves the workspace 0.0.x line; the user
 # surface (API.md §5.2) is fixed per minor, `lab` stays outside semver. 0.2.0: task E-80
 # (`Quality::Standard` = ABR 160). 0.2.1: task E-86 (ABR after a silent lead-in).
+# 0.3.1: tasks E-89…E-97 (output bytes change at every setting; D-0640).
 # 0.3.0: task E-83 (VBR V4 = one-pass G-k + C68, T-177).
-version = "0.3.0"
+version = "0.3.1"
 edition.workspace = true
 rust-version.workspace = true
 # GPL-3.0-only, or a commercial license from the copyright holder (D-0438, COMMERCIAL.md).

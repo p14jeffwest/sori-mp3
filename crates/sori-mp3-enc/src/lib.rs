@@ -84,7 +84,28 @@ mod guard;
 // E-05k: the file-start reservoir policy (design 10 §4.7) — experiment only.
 mod outer;
 mod quant;
+// R-62 (D-0527): the analysis-only allocation plan hooks — experiment only.
+#[cfg(feature = "experiments")]
+pub mod r62;
+// R-64 (D-0536): the analysis-only SHORT quantisation arms, mask capture and filterbank.
+#[cfg(feature = "experiments")]
+pub mod r64;
+// R-72 (D-0592): the analysis-only band-step hooks (given steps, given gain, the mid cap).
+#[cfg(feature = "experiments")]
+pub mod r72;
+// R-75 (D-0626): the analysis-only bit-split hooks (final budget, granule extra, M/S share).
+#[cfg(feature = "experiments")]
+pub mod r75;
 mod rate;
+// S-123 (D-0594): gain-driven scalefactors — task E-97: ⓑ `once` in both builds (CBR 320's
+// default); the module is public only with `experiments` (ⓐ `enum` and R-73 read it).
+#[cfg(feature = "experiments")]
+pub mod s123;
+#[cfg(not(feature = "experiments"))]
+#[allow(dead_code)] // ⓐ `enum_fit` and the R-73 helpers are experiment paths
+mod s123;
+// S-132 (D-0628): the M/S split by the side-energy share — task E-97: both builds.
+mod s132;
 mod sfrepr;
 mod shortmask;
 // S-45: design 10 §4.8 SHORT draw by block type + recovery guard (the 128 segment's
@@ -253,6 +274,76 @@ mod e80_tests;
 mod e83_tests;
 #[cfg(test)]
 mod e86_tests;
+#[cfg(test)]
+mod e89_tests;
+#[cfg(test)]
+mod e90_tests;
+#[cfg(test)]
+mod e91_tests;
+#[cfg(test)]
+mod e92_tests;
+#[cfg(test)]
+mod e93_tests;
+#[cfg(test)]
+mod e94_tests;
+#[cfg(test)]
+mod e94b_tests;
+#[cfg(test)]
+mod e95_tests;
+#[cfg(test)]
+mod e96_tests;
+#[cfg(test)]
+mod e97_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s101_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s102_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s105_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s106_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s107_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s108_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s109_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s111_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s112_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s113_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s114_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s115_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s116_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s117_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s118_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s119_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s121_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s122_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s123_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s125_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s126_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s127_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s128_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s130_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s132_tests;
 #[cfg(all(test, feature = "experiments"))]
 mod s45_tests;
 #[cfg(all(test, feature = "experiments"))]
@@ -309,6 +400,42 @@ mod s76_tests;
 mod s77_tests;
 #[cfg(all(test, feature = "experiments"))]
 mod s78_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s79_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s80_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s81_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s82_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s83_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s84_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s85_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s87_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s90_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s91_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s92_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s93_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s94_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s95_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s96_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s97_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s98_tests;
+#[cfg(all(test, feature = "experiments"))]
+mod s99_tests;
 #[cfg(test)]
 mod tests;
 

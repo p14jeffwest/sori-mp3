@@ -13,9 +13,22 @@ use std::f64::consts::TAU;
 use sori_mp3_core::{FrameIter, InfoTag};
 use sori_mp3_dec::stream::{decode_all, DecoderOptions, Trim};
 use sori_mp3_enc::{
-    lab::{encode_to_vec, EncoderConfig, InfoTagMode, RateMode, RateReason, RateSelect, RateTable},
+    lab::{EncoderConfig, InfoTagMode, RateMode, RateReason, RateSelect, RateTable},
     EncodeError, Encoder,
 };
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
 
 /// `c` with the former default (no measured-segment values, D-0217 ② (가)).
 fn rate_table_off(mut c: EncoderConfig) -> EncoderConfig {
@@ -212,7 +225,7 @@ fn default_gapless_and_info_tag() {
     let c = EncoderConfig::cbr(44_100, 2, 64);
     let rate = want_rate(44_100, 2, 64);
     let want = (n as u64 * u64::from(rate)).div_ceil(44_100);
-    let mp3 = encode_to_vec(c, &pcm).unwrap();
+    let mp3 = sori_mp3_enc::lab::encode_to_vec(c, &pcm).unwrap();
     assert_eq!(header_rate(&mp3), rate);
     let d = decode_all(
         &mp3,

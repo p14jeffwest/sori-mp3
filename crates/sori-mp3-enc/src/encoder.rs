@@ -20,7 +20,6 @@ use crate::bandwidth::{
     b_max_long, back_and_forth, h_aud, lame_lowpass_byte, lowpass, table_cutoff, zone_of,
     zone_rules, BandHysteresis, BandState, Cutoff, ZeroRule,
 };
-#[cfg(test)]
 use crate::blocks::BlockDecider;
 use crate::blocks::{fixed_block, AttackFlags};
 use crate::holefill::{self, HfHoleFill, Slot};
@@ -233,6 +232,9 @@ pub struct Config {
     /// C38 of 14 §3.2.3 (S-54): the 'band off' floor of the high M bands (default `None`).
     #[cfg(feature = "experiments")]
     pub band_floor: Option<rate::BandFloor>,
+    /// Tasks E-94·E-94b: long granules' Huffman plans search the region split (`false` here,
+    /// `true` from every [`crate::EncoderConfig`] without `no_region_search`).
+    pub region_search: bool,
     /// S-56 (16 §1.3.1): the bound on the `pred_mdct` mid-band loosening (default `None`).
     /// Both builds (task E-33: the CBR 128 default).
     pub pm_cap: Option<crate::PmCap>,
@@ -459,6 +461,7 @@ impl Config {
             overflow_guard: None,
             #[cfg(feature = "experiments")]
             band_floor: None,
+            region_search: false,
             pm_cap: None,
             #[cfg(feature = "experiments")]
             pm_gate: None,
@@ -864,6 +867,10 @@ struct Queued {
     /// gate in some channel (`false` without an output or with the gate off).
     #[cfg(feature = "experiments")]
     strong: bool,
+    /// S-108 (10 §4.9): the detector's change in this granule — the largest over channels of
+    /// `10·log10(post/pre)` of the (b2) gate sums (60 when the pre window is silent, 0 without
+    /// an output).
+    rise_db: f32,
     /// 16 §4.2.1 (S-59): the ratios on the ISO floor per channel, long and short (`None`
     /// without the attack guard).
     iso: [Option<IsoRatios>; 2],
@@ -912,6 +919,7 @@ impl Queued {
             onset: [None; 2],
             #[cfg(feature = "experiments")]
             strong: false,
+            rise_db: 0.0,
             iso: [None; 2],
             #[cfg(feature = "experiments")]
             hf_sfm: [[0.0; 2]; 2],
@@ -1268,6 +1276,12 @@ pub struct FrameEncoder {
     ms_corr_run: u32,
     #[cfg(feature = "experiments")]
     pub(crate) ms_corr_trace: Option<Vec<stereo::GranuleCorr>>,
+    /// S-126 (12 §3.2.5): the `ρ` thresholds of level ① (default 12 §3.2).
+    pub(crate) ms_rho: stereo::RhoRule,
+    /// S-126: per stereo frame the mode before it, the coded mode and both granules'
+    /// [`GranuleStats`] (`None` off).
+    #[cfg(feature = "experiments")]
+    pub(crate) ms_stats_trace: Option<Vec<(bool, bool, [GranuleStats; 2])>>,
     /// S-73 (12 §3.2.4.2, C65): the attack guard of the correlation rule — frames in one of
     /// these classes ([`stereo::ms_guard`] bits) stay M/S (0 off — `Encoder::set_ms_guard`),
     /// the per-frame class trace (`None` off), and the previous granule's `(E_lr, block not
@@ -1306,6 +1320,454 @@ pub struct FrameEncoder {
     /// from sfb `.0` up times `.1` (`2^{−h/1024}`); `None` off (`Encoder::set_vbr_hf_keep`).
     /// Task E-83: both builds — VBR V4's default sets it from the item's statistics.
     pub(crate) vbr_hf_keep: Option<(usize, f32)>,
+    /// S-79 (design 14 §2.4, C70): the sfb 21 noise target (`None` off). Task E-89: both
+    /// builds — the CBR 256 / VBR V2 default (`crate::stream::HF21_DEFAULT`) or the experiment
+    /// `Encoder::set_hf21`.
+    pub(crate) hf21: Option<crate::bandwidth::Hf21>,
+    /// S-79: long granules the sfb 21 pull moved.
+    #[cfg(feature = "experiments")]
+    pub(crate) hf21_pulls: u64,
+    /// S-80 (design 14 §3.2.4, measurement only): the sfb 17–20 hole census — `None` off.
+    /// `[active, coded, zero_init, zero_capped, zero_gain]` over long band·granule·channel.
+    #[cfg(feature = "experiments")]
+    pub(crate) hole_census: Option<[u64; 5]>,
+    /// S-80: the start of the granule `fit` is coding (zero at init, sf beyond SFMAX, active).
+    #[cfg(feature = "experiments")]
+    pub(crate) hole_stash: Option<[(bool, bool, bool); 4]>,
+    /// S-83 (design 14 §3.2.5, measurement only): the long sfb 17–21 on/off census — `None`
+    /// off. Per band `[active, coded, zero_init, zero_capped, zero_gain, on→off, off→on,
+    /// zero_init within 10 dB of the mask]`; a flip counts between two active long granules
+    /// of the same channel slot.
+    #[cfg(feature = "experiments")]
+    pub(crate) flip_census: Option<[[u64; 8]; 5]>,
+    /// S-83: the start of the granule `fit` is coding, sfb 17–21 (zero, capped, active, near).
+    #[cfg(feature = "experiments")]
+    pub(crate) flip_stash: Option<[(bool, bool, bool, bool); 5]>,
+    /// S-83: per channel slot, sfb 17–21 of the last active long granule (0 none, 1 off, 2 on).
+    #[cfg(feature = "experiments")]
+    pub(crate) flip_prev: [[u8; 5]; 2],
+    /// S-83: the channel slot of `flip_stash`.
+    #[cfg(feature = "experiments")]
+    pub(crate) flip_slot: usize,
+    /// Task E-94 (tests): every granule written by the gain path — values, plan, `sfb_row`
+    /// (`None` off).
+    #[cfg(test)]
+    pub(crate) plan_log: Option<Vec<([i32; 576], HuffPlan)>>,
+    /// S-83 (design 14 §3.2.5): the high-band hold (`None` off — `Encoder::set_hf_keep`; task
+    /// E-93: both builds, V0·V2·V4's default).
+    pub(crate) hf_keep: Option<crate::bandwidth::HfKeep>,
+    /// S-83: per channel slot and long sfb, granules since the band's last unheld 'on' (0),
+    /// 255 off.
+    pub(crate) keep_age: [[u8; 22]; 2],
+    /// S-83: the bands the hold kept on in the granule `fit` coded last.
+    pub(crate) keep_now: u32,
+    /// S-83: bands kept by (A) the start, granules (A) pulled, lines (B) the floor set.
+    #[cfg(feature = "experiments")]
+    pub(crate) keep_hits: [u64; 3],
+    /// S-80 (14 §3.2.4, C71): the near-threshold rescue (`None` off). Task E-90: both builds
+    /// — the CBR 112 / 128 default (`crate::stream::RESCUE_DEFAULT`) or the experiment
+    /// `Encoder::set_rescue`.
+    pub(crate) rescue: Option<crate::bandwidth::Rescue>,
+    /// S-80: per channel slot, the long bands coded in the previous granule (bit `b`; read by
+    /// the `hold` form only), and (`experiments`) the band·granule slots the rescue lowered.
+    pub(crate) rescue_prev: [u32; 2],
+    #[cfg(feature = "experiments")]
+    pub(crate) rescue_hits: u64,
+    /// S-82 (design 14 §2.4.2): the C70 guards (`None` off). Task E-92: both builds — CBR
+    /// 192's `near` default (`crate::stream::HF21_DEFAULT`) or `Encoder::set_hf21_guard`.
+    pub(crate) hf21_guard: Option<crate::bandwidth::Hf21Guard>,
+    /// S-82: per channel slot, the long granules left in the post-SHORT hold, and the last long
+    /// granule's settled gain minus its unpulled start (`i32::MIN` none).
+    pub(crate) hf21_slot: ([u8; 2], [i32; 2]),
+    /// S-82: this granule — the sfb 21 C70 target was left out (`near`), the C71 bands rescued.
+    pub(crate) hf21_now: (bool, u32),
+    /// S-87 (design 14 §2.4.5, C78): the C70 attack-granule guard — on SHORT, START/STOP and
+    /// the next `k` long granules of a channel slot after a SHORT, neither the sfb 21 target nor
+    /// the pull (`None` off; `Encoder::set_hf21_attack`, experiments only).
+    pub(crate) hf21_att: Option<u8>,
+    /// S-87 (design 14 §2.4.6, C79): the lowpass of SHORT and START/STOP granules (`None` = the
+    /// stream's cut; `Encoder::set_attack_cut`, experiments only).
+    pub(crate) att_cut: Option<crate::bandwidth::Cutoff>,
+    /// S-87: per channel slot, the long granules left in the C78 window, and whether the slot's
+    /// current granule is inside (the masks of both channels come before their gain searches).
+    pub(crate) hf21_att_slot: ([u8; 2], [bool; 2]),
+    /// S-90 (design 13 §13, C80–C82; experiments only, all off by default) — high-rate coding
+    /// efficiency without PE: `.0` C80 an M unit of an M/S frame takes the shares of the
+    /// frame's remaining all-zero S units (the E-06g hook as a knob); `.1` C81 a CBR unit is
+    /// not coded finer than `gg0 − δ` (its mask target; the bits left carry on to the next
+    /// unit and the reservoir); `.2` C82 the reservoir draw level `θ` in tenths of
+    /// `max_begin` (10 §4.4 `⌊0.8·Q_max⌋` → `⌊θ/10·Q_max⌋`, `θ < 8` draws earlier).
+    pub(crate) eff: (bool, Option<u8>, Option<u8>),
+    /// S-90: units whose gain C81 raised to `gg0 − δ`, and the bits that freed.
+    #[cfg(feature = "experiments")]
+    pub(crate) eff_stats: (u64, u64),
+    /// S-91 (design 13 §14; experiments only, all off by default): `.0` C83 the S2 share
+    /// floor `φ` in eighths — a unit of a weighted M/S split gets at least `⌊φ/8⌋` of its 09 §4
+    /// equal share; `.2` C83 granule-local — the weighted split moves bits between the M and S
+    /// units of one granule only (the granule's pot is its 09 §4 equal share of the frame,
+    /// `⌊remaining/(ngr − gr)⌋` at its start); `.1` C84 the hull-cost reservoir draw gain `κ` in eighths — the frame's
+    /// budget moves by `κ/8 · (D_f / D̄ − 1) · 8·slots` (clamped to the reservoir), `D_f` the
+    /// frame's demand counted once (Σ units' Huffman bits at their own `gg0`), `D̄` its running
+    /// mean.
+    #[cfg(feature = "experiments")]
+    pub(crate) s91: (Option<u8>, Option<u8>, bool),
+    /// S-91 C84: the running mean `D̄` of the frame demand (0 before the first frame).
+    #[cfg(feature = "experiments")]
+    pub(crate) s91_dbar: f64,
+    /// S-91: C83 units raised to the floor; C84 frames drawn above / saved below the outer
+    /// budget.
+    #[cfg(feature = "experiments")]
+    pub(crate) s91_stats: (u64, u64, u64),
+    /// S-92 (design 14 §2.4.9, C85; experiments only, off by default): the safe-funding gate
+    /// `(τ, k, s)` — a granule is *unsafe* when its frame has a non-NORM block, when it lies
+    /// within `k` granules after a SHORT, or when the last coded margin `gg0 − gg` of either
+    /// channel is below `τ` steps. Unsafe granules keep the C79 attack cut, no C70 target or
+    /// pull and the 09 §4 equal M/S split; safe ones take the weighted split blended by `s/4`.
+    #[cfg(feature = "experiments")]
+    pub(crate) s92: Option<(u8, u8, u8)>,
+    /// S-92: the staged frame's unsafe granules, the granule being coded, the last coded
+    /// margin per channel, and granules left in the after-SHORT window.
+    #[cfg(feature = "experiments")]
+    pub(crate) s92_state: ([bool; 2], bool, [i32; 2], u8),
+    /// S-92: granules staged unsafe / all staged.
+    #[cfg(feature = "experiments")]
+    pub(crate) s92_stats: (u64, u64),
+    /// S-93 (design 14 §2.4.10, D-0491; experiments only, off by default): the CBR fidelity
+    /// mode — `.0` C86 the even mask margin `m` dB (every band mask `M_b` of the model is
+    /// taken as `M_b · 10^{−m/10}`, so the zeroing, the closed form and the gain search all
+    /// aim `m` dB under it); `.1` C87 the worst-granule-first split — the frame's units share
+    /// the budget so that each sits the same number of gain steps `δ` under its own mask
+    /// target `gg0` (`Some(0)`: the largest `δ` with `Σ_u R_u(gg0_u − δ) ≤ B_f`, each `R_u`
+    /// the coder's count) — or, `Some(f)`, the floor form: a unit whose count at margin `f`
+    /// exceeds its equal share takes the excess from the units below theirs; a unit's share
+    /// is `remaining · R_u / Σ_{left} R`.
+    #[cfg(feature = "experiments")]
+    pub(crate) fid: (Option<u8>, Option<u8>),
+    /// S-118 X2 (design 10 §4.10): the frame's units share its budget by their need —
+    /// `r_u = (8 − α)·mean(N) + α·N_u`, `N_u` the coder's count at the unit's own mask target
+    /// `gg0_u` (once, before its search; no PE, no search) — `α` in eighths (1…8), `None` off.
+    #[cfg(feature = "experiments")]
+    pub(crate) s118: Option<u8>,
+    /// S-118 X2 floor form (design 10 §4.10): a unit's budget is at least
+    /// `min(κ·N_u, remaining)` (κ whole, 1…8), the rest of the split unchanged; `None` off.
+    #[cfg(feature = "experiments")]
+    pub(crate) s118_floor: Option<u8>,
+    /// S-118: `N_u` is the unit's SMR sum `Σ_b max(0, 10·log10(E_b / M_b))` (tenths of a dB,
+    /// per band — not per line) instead of the coder's count.
+    #[cfg(feature = "experiments")]
+    pub(crate) s118_smr: bool,
+    /// S-118: X2 leaves the frame's draw on its granule (10 §4.8 `target`) and splits only
+    /// the frame's own share by need.
+    #[cfg(feature = "experiments")]
+    pub(crate) s118_keep: bool,
+    /// S-118 census: per frame `[frame, N×4, budget×4, bits×4]` (`None` off).
+    #[cfg(feature = "experiments")]
+    pub(crate) s118_census: Option<Vec<[u32; 13]>>,
+    /// S-93 C86: `10^{−m/10}` (1 when off).
+    #[cfg(feature = "experiments")]
+    pub(crate) fid_scale: f32,
+    /// S-93 C87: frames split, Σ of their common margin `δ` (gain steps; the floor form: Σ
+    /// of the bits moved).
+    #[cfg(feature = "experiments")]
+    pub(crate) fid_stats: (u64, i64),
+    /// S-94 (design 14 §2.4.11, D-0492; experiments only, off by default): `.0` C88 the low-band
+    /// margin `(x, G)` — a NORM unit of an all-NORM frame whose channel's last coded
+    /// `global_gain` was ≥ `G` (the shallow-distortion granules of M-20) takes its mask
+    /// `x/2` dB lower in the bands that end at or below 2 kHz and `x/4` dB lower up to
+    /// 18 kHz; `.1` the C87 share floor `φ` in eighths of the mean count (S-91 φ form).
+    #[cfg(feature = "experiments")]
+    pub(crate) s94: (Option<(u8, u8)>, Option<u8>),
+    /// S-94 C88: the unit being coded is a candidate; the last coded `global_gain` per
+    /// channel.
+    #[cfg(feature = "experiments")]
+    pub(crate) s94_state: (bool, [u8; 2]),
+    /// S-94 C88: candidate units / all units coded.
+    #[cfg(feature = "experiments")]
+    pub(crate) s94_stats: (u64, u64),
+    /// S-95 (design 14 §2.4.12, D-0497; experiments only, off by default): the C87 level `W`
+    /// guards — `.0` C89 W only in all-NORM frames (an attack frame keeps the 09 §4 split);
+    /// `.1` C90 the W cap `ψ` in eighths of the frame's mean count (no unit above it);
+    /// `.2` C91 the warm start — the common margin is searched from the last frame's `δ*`
+    /// (bracket ±4, widened by doubling) instead of the full −40…160.
+    #[cfg(feature = "experiments")]
+    pub(crate) s95: (bool, Option<u8>, bool),
+    /// S-95 C91: the last frame's common margin `δ*` (none before the first).
+    #[cfg(feature = "experiments")]
+    pub(crate) s95_last: Option<i32>,
+    /// S-95: frames W skipped by C89; coder counts made by the W search.
+    #[cfg(feature = "experiments")]
+    pub(crate) s95_stats: (u64, u64),
+    /// S-96 (design 14 §2.4.13, D-0499; experiments only, off by default): C92 the onset draw —
+    /// `(head, tail)` the 10 §4.8 class weight (eighths) of a SHORT granule that opens a run
+    /// (the granule before it not SHORT) and of one that continues it (default 8 / 8).
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_onset: Option<(u8, u8)>,
+    /// S-96 C92: whether the last staged granule was SHORT.
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_prev_short: bool,
+    /// S-96 C93 the quiet sparse floor (VBR): `(level, bands, h)` — a long unit whose level
+    /// `10·log₁₀(ΣE_b)` is below `level` dB and whose bands within 30 dB of its loudest band
+    /// number at most `bands` takes its mask `2^{−h/1024}` lower.
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_quiet: Option<(i8, u8, u16)>,
+    /// S-96 C94: the cap `k` (0…7) of every SHORT window's `subblock_gain` (none = 11 §7.2).
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_sbg: Option<u8>,
+    /// S-109 C114: SHORT units keep `scalefac_scale = 0` (design 11 §7.3.1).
+    pub(crate) s109_scale0: bool,
+    /// S-109 round 2: C114's `keep:T` (0 = C114 as is).
+    pub(crate) s109_keep: u8,
+    /// S-114: the C114 guard `G` (scale-0 steps; 0 = off).
+    pub(crate) s114_guard: u8,
+    /// S-111 W1: the attack-edge threshold `E` dB (design 11 §7.2.2); `None` = 11 §7.2.
+    pub(crate) s111_edge: Option<u8>,
+    /// S-113 G1: W1's depth threshold `D` dB (0 = every window before the edge).
+    pub(crate) s113_depth: u8,
+    /// S-109 census of the coded SHORT units: `[units, sbg ≠ 0, scale 1, part2+3 bits]`.
+    #[cfg(feature = "experiments")]
+    pub(crate) s109_census: Option<[u64; 4]>,
+    /// S-96 C95: `(s, k)` the bottom long bands `0..=k` at least `s` dB SNR.
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_low: Option<(u8, u8)>,
+    /// D-0502 C96: the class weight (eighths) of the NORMAL/START granules of a frame after a
+    /// near-silent frame (0 = off).
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_silence: u8,
+    /// D-0502 C96: the C92 head weight only for a late head (last window ≥ 7/8 of the energy).
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_late: bool,
+    /// D-0502 C96: granules weighted as after silence.
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_silence_hits: u64,
+    /// D-0502 C96: the last frame's `(main-data bits written, 8·S)`.
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_prev_used: Option<(u32, u32)>,
+    /// S-96 C95 gate `g` dB (0 = none): only bands `g` dB under the unit's loudest.
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_low_gate: u8,
+    /// S-96 C95: bands whose target C95 lowered.
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_low_hits: u64,
+    /// S-97 C97 (design 14 §2.4.14, D-0503; experiments only, off by default): the decision
+    /// granule draw — `(d, rho, floor, cap)`: a unit whose first quantisation leaves at least
+    /// `d` bands with noise above the mask is fitted once more with an extra from the reservoir
+    /// water `rho/8·(q − ⌊floor/10·Q_max⌋)`, at most `cap/8` of the frame's mean unit share.
+    #[cfg(feature = "experiments")]
+    pub(crate) s97: Option<(u8, u8, u8, u8)>,
+    /// S-97 C97: the frame's water left (bits) and the mean unit share (bits).
+    #[cfg(feature = "experiments")]
+    pub(crate) s97_water: (u32, u32),
+    /// S-97 C97: the last fitted unit's bands with noise above the mask.
+    #[cfg(feature = "experiments")]
+    pub(crate) s97_last: u32,
+    /// S-97 C98 (design 14 §2.4.14): `(delta, share)` — in a long M/S granule the S unit's
+    /// surplus over the bits it needs `delta` gain steps under its own mask moves to the M
+    /// unit (`share/8` of it). sfb 21 has no scalefactor, so the M unit's finer gain is what
+    /// reaches 16–20 kHz.
+    pub(crate) s98: Option<(u8, u8)>,
+    /// S-97 C98: M/S long granules seen, granules with a surplus moved, bits moved.
+    #[cfg(feature = "experiments")]
+    pub(crate) s98_stats: [u64; 3],
+    /// S-105 (design 14 §2.4.22): the S unit's preparation made by C98's need count, kept
+    /// for that unit's own fit (granule `gr`) so it is not made twice — the same values.
+    s98_prep: Option<(usize, Prepared)>,
+    /// Task E-96: the granule the gain path codes (C98's kept preparations are matched to it).
+    cur_gr: usize,
+    /// S-105 ②: the M unit's preparation made for the guard, kept for its own fit.
+    s98_prep_m: Option<(usize, Prepared)>,
+    /// S-105 ② (design 14 §2.4.22): C107 the L/R-noise guard of C98 — no S → M move in a
+    /// granule whose S unit's mask-level gain is not at least `k` steps finer than the M
+    /// unit's (`gg0_S + k > gg0_M`: S's noise would not stay under M's in L and R).
+    pub(crate) s105_guard: Option<u8>,
+    /// S-105 ②: granules the guard held.
+    #[cfg(feature = "experiments")]
+    pub(crate) s105_held: u64,
+    /// S-105 ①: reuse the plan's S analysis and keep the preparation (`set_c98_reuse`).
+    pub(crate) s105_reuse: bool,
+    /// S-105 ② (measurement only): one row per coded unit — `granule ch budget used s_est need
+    /// surplus global_gain m21_db10 need_m` (the C98 columns 0 outside a C98 M unit;
+    /// `m21_db10` = M's sfb 21 energy over its mask, dB × 10 + 1000).
+    #[cfg(feature = "experiments")]
+    pub(crate) s105_census: Option<alloc::vec::Vec<[u32; 10]>>,
+    #[cfg(feature = "experiments")]
+    s105_row: [u32; 5],
+    #[cfg(feature = "experiments")]
+    s105_gran: u32,
+    /// S-106 (design 14 §2.4.23): C108 the exposure hold of C98 — `tau` dB: no S → M move in
+    /// a long M/S granule where the S signal, as it reaches the weaker of L and R (`E_S/2`), is
+    /// within `tau` dB of that channel's energy (`E_W = (E_M + E_S − 2|Σ m·s|)/2`). Own
+    /// granule's lines only (energies and their cross term — no PE, no mask, no look-ahead).
+    #[cfg(feature = "experiments")]
+    pub(crate) s106_expo: Option<u8>,
+    /// S-106: granules C108 held.
+    #[cfg(feature = "experiments")]
+    pub(crate) s106_held: u64,
+    /// S-106 (design 14 §2.4.23): C109 the reservoir-level hold of C98 — `theta` %: no S → M
+    /// move in a frame that starts with the reservoir below `theta`% of its largest begin (the
+    /// reservoir still refilling after a draw). A level rule on `q` only (D-0151 ③; no PE, no
+    /// look-ahead).
+    #[cfg(feature = "experiments")]
+    pub(crate) s106_level: Option<u8>,
+    /// S-106 C109: this frame's reservoir is at the level (set by the outer path; true elsewhere).
+    #[cfg(feature = "experiments")]
+    s106_level_ok: bool,
+    /// S-106: granules C109 held.
+    #[cfg(feature = "experiments")]
+    pub(crate) s106_lvl_held: u64,
+    /// S-107 (design 14 §2.4.24): C110 the per-granule cap of C98 — at most `c` bits move from
+    /// S to M in one granule (the move is `min(share × surplus, c)`). A size rule on the
+    /// granule's own move only (no PE, no λ, no look-ahead).
+    pub(crate) s107_cap: Option<u16>,
+    /// S-121 (design 14 §2.4.25, C119; experiments only): C98's S → M move also in SHORT M/S
+    /// granules, capped at this many bits per granule (C110's form). `None` = NORMAL only.
+    #[cfg(feature = "experiments")]
+    pub(crate) s121_cap: Option<u16>,
+    /// S-123 (design 09 §6.14; experiments only): gain-driven scalefactors on long units —
+    /// `(once, margins)`: `once = false` ⓐ `enum`, `true` ⓑ `once`. `None` off.
+    pub(crate) s123: Option<(bool, crate::s123::Margins)>, // margins carry `keep_scale`
+    /// S-123 ⓑ: per channel the last long unit's `gg − gg0`.
+    pub(crate) s123_prev: [Option<i32>; 2],
+    /// S-125 kr (09 §6.15): S-123 ⓑ rests on a granule whose own rise ≥ this (dB).
+    pub(crate) s125_rest: Option<u8>,
+    /// S-125: the rise of the granule being coded ([`Staged::rise`], its own detector output).
+    s125_rise: f32,
+    /// S-125: units that rested.
+    #[cfg(feature = "experiments")]
+    pub(crate) s125_rested: u64,
+    /// S-132 (14 §2.4.28): the side-energy M/S split `(a, c)` in thousandths, and the S share
+    /// kept for the granule's second unit.
+    pub(crate) s132: Option<(u16, u16)>,
+    s132_kept: Option<u32>,
+    /// S-132: `[M/S granules split, Σ φ (thousandths), granules with φ > 0, Σ bits moved]`.
+    #[cfg(feature = "experiments")]
+    pub(crate) s132_stats: [u64; 4],
+    /// S-130 `ra` (09 §2.3.2): the midpoint rounding at the fixed gain/scalefactors when it
+    /// fits the unit's budget.
+    #[cfg(feature = "experiments")]
+    pub(crate) s130_ra: bool,
+    /// S-130: `[long tried, long N, long over budget, long over format, short tried, short N,
+    /// short over budget, short over format, long not plain ISO, short not plain ISO]`.
+    #[cfg(feature = "experiments")]
+    pub(crate) s130_stats: [u64; 10],
+    /// S-130: the unit's analysis, kept from `fit` for the `ra` try.
+    #[cfg(feature = "experiments")]
+    s130_an: Option<Box<Analysed>>,
+    /// S-130 test record per tried unit: `[gg before, sf key before, gg after, sf key after,
+    /// bits, budget, midpoints kept]`.
+    #[cfg(all(test, feature = "experiments"))]
+    pub(crate) s130_log: Vec<[u32; 7]>,
+    /// S-107: granules whose move C110 cut.
+    #[cfg(feature = "experiments")]
+    pub(crate) s107_capped: u64,
+    /// S-108 (design 10 §4.9, measurement only): one row per CBR frame of the default outer
+    /// path — `slots q budget need_gr0 need_gr1 bt(gr0 | gr1 << 4) strong(gr0 | gr1 << 1)
+    /// used_bits`, `need` = Σ channels of the rate at the mask-level gain (counted once).
+    #[cfg(feature = "experiments")]
+    pub(crate) s108_census: Option<alloc::vec::Vec<[u32; 8]>>,
+    /// S-128 (10 §4.9): with the census on, per frame `[want, drawn, repaid, q, floor]` of
+    /// C112 — the table bits asked, the bits drawn, the bits repaid, the reservoir before
+    /// (bytes) and 1 if the keep floor was what limited the draw.
+    #[cfg(feature = "experiments")]
+    pub(crate) s128_draws: alloc::vec::Vec<[u32; 5]>,
+    /// S-108 (design 10 §4.9): C111 the need draw — see [`S108Need`]. `None` off.
+    pub(crate) s108: Option<S108Need>,
+    /// S-108: bits the current frame may still draw for its units' need (set per frame).
+    s108_allow: u32,
+    /// S-108: the last fitted unit's drawn extra (added back to the frame's `remaining`).
+    #[cfg(feature = "experiments")]
+    s108_extra: u32,
+    /// S-108: the current frame's drawn extras.
+    #[cfg(feature = "experiments")]
+    s108_frame_extra: u32,
+    /// S-108: `[frames that drew, bits drawn, frames that repaid, bits repaid]`.
+    #[cfg(feature = "experiments")]
+    pub(crate) s108_stats: [u64; 4],
+    /// S-108 (10 §4.9) C113, R-62 H1: a unit's unused bits carry on to the frame's next units
+    /// only `c/8` of them; the rest goes to the reservoir (the frame's last unit stops taking
+    /// every leftover). No signal feature. `None` = all carried on (the default).
+    #[cfg(feature = "experiments")]
+    pub(crate) s108_carry: Option<u8>,
+    /// S-108 C113: bits handed to the reservoir.
+    #[cfg(feature = "experiments")]
+    pub(crate) s108_withheld: u64,
+    /// S-98 C99 (design 14 §2.4.15, D-0504): the dense-attack gate of the attack shape — a
+    /// SHORT run that starts fewer than `m` granules after the last one ended keeps the
+    /// stream's SHORT shaping instead of `attack_shape` (block types only).
+    #[cfg(feature = "experiments")]
+    pub(crate) s99: Option<u8>,
+    /// S-98 C99: `(granules since the last SHORT run ended, gap before the current run,
+    /// dense flag per granule of the staged frame)`.
+    #[cfg(feature = "experiments")]
+    pub(crate) s99_state: (u32, u32, [bool; 2]),
+    /// S-98 C99: SHORT granules kept to the stream shaping / SHORT granules seen.
+    #[cfg(feature = "experiments")]
+    pub(crate) s99_stats: (u64, u64),
+    /// S-98 C100 (14 §2.4.15): the C98 guard — `rise` dB: no S → M move in a frame with a
+    /// non-NORMAL granule, nor in a granule whose energy (both channels) is more than `rise`
+    /// dB over the granule before it or under the next granule of the frame.
+    #[cfg(feature = "experiments")]
+    pub(crate) s100: Option<u8>,
+    /// S-98 C100: the last staged granule's energy (both channels).
+    #[cfg(feature = "experiments")]
+    pub(crate) s100_prev_e: f32,
+    /// S-98 C100: the staged frame's granules the guard holds back.
+    #[cfg(feature = "experiments")]
+    pub(crate) s100_hold: [bool; 2],
+    /// S-98 C100: granules the guard held back.
+    #[cfg(feature = "experiments")]
+    pub(crate) s100_held: u64,
+    /// S-99 C101 (14 §2.4.16): the look-ahead water raise — `(k, u)`: a frame waits for `k`
+    /// granules beyond its own, and an all-NORMAL frame with a SHORT or START block among
+    /// the decided ones gives up `u/64` of its slots to the reservoir (CBR outer layer).
+    #[cfg(feature = "experiments")]
+    pub(crate) am_look: Option<(u8, u8)>,
+    /// C101: `(frames that gave up bits, bytes given up)`.
+    #[cfg(feature = "experiments")]
+    pub(crate) am_look_stats: (u64, u64),
+    /// S-99 C102 (14 §2.4.16): `ΔL` added to the VBR noise target of the SHORT granules (task
+    /// E-95: both builds, VBR V2's default).
+    pub(crate) am_dl: u16,
+    /// S-101 (14 §2.4.18, measurement only): the fit census — per block class (0 NORMAL,
+    /// 1 START/STOP, 2 SHORT) `[units, under budget by ≥ 128 bits, of those capped by the
+    /// quantiser range at gg − 1, bits left under budget by the capped ones]`.
+    #[cfg(feature = "experiments")]
+    pub(crate) s101_fit: Option<[[u64; 4]; 3]>,
+    /// S-101 C104 (14 §2.4.18): the SHORT shape headroom `h` (gain steps over the flat
+    /// overflow floor), and the units whose scalefactors it lowered.
+    #[cfg(feature = "experiments")]
+    pub(crate) s101_head: (Option<u8>, u64),
+    /// S-102 C106: long-granule shape headroom `h` and the units it lowered.
+    #[cfg(feature = "experiments")]
+    pub(crate) s102_lhead: (Option<u8>, u64),
+    /// S-101 C105 (14 §2.4.18): the SHORT second-channel floor `φ` (eighths of the equal
+    /// share), and `(units raised to the floor, silent-S granules whose pot went to M)`.
+    #[cfg(feature = "experiments")]
+    pub(crate) s101_split: Option<u8>,
+    #[cfg(feature = "experiments")]
+    pub(crate) s101_split_stats: (u64, u64),
+    /// S-97: units probed, units fitted again, extra bits granted, extra bits used, and the
+    /// redone units by block type (NORMAL, START/STOP, SHORT).
+    #[cfg(feature = "experiments")]
+    pub(crate) s97_stats: [u64; 7],
+    /// S-96: SHORT-class frames re-weighted by C92; units C93 lowered / units seen.
+    #[cfg(feature = "experiments")]
+    pub(crate) s96_stats: (u64, u64, u64),
+    /// S-82: pulls skipped by `hold`, `near`, `afford`, `lam0_off`; reach applications.
+    #[cfg(feature = "experiments")]
+    pub(crate) hf21_skips: [u64; 5],
+    /// S-87: pulls (and targets) skipped by the C78 attack window.
+    #[cfg(feature = "experiments")]
+    pub(crate) hf21_att_skips: u64,
+    /// S-82 (design 14 §3.2.4.2): the reach of SFMAX-blocked rescued bands (`None` off). Task
+    /// E-92: both builds — CBR 112's default (`crate::stream::RESCUE_DEFAULT`) or
+    /// `Encoder::set_reach`.
+    pub(crate) reach: Option<crate::bandwidth::Reach>,
+    /// S-84 (design 09 §6.10.4, C76): the shaping `α = k/8` (8 = the mask's own steps) of the
+    /// attack granules — `.0` SHORT, `.1` the transitions START/STOP — `None`: as before
+    /// (`quant_shape_short` / the stream's `quant_shape`). Set through `Encoder::set_attack_shape`,
+    /// so VBR/ABR take it too.
+    #[cfg(feature = "experiments")]
+    pub(crate) attack_shape: (Option<u8>, Option<u8>),
     /// 16 §4.2.1 (S-59): the last two coded block types (newest first) and the granules
     /// guarded / coded so far.
     pub(crate) hf_guard: ([BlockType; 2], u64, u64),
@@ -1359,10 +1821,10 @@ pub struct FrameEncoder {
     /// Psychoacoustic model (MPEG-1 `Iso` quantiser with [`MaskSource::Psy`]).
     psy: Option<Model>,
     /// Attack detector per channel ([`BlockMode::Auto`]).
-    detector: [Detector; 2],
+    pub(crate) detector: [Detector; 2],
     /// Outer layer (design 13 §1.3, E-07a): the block decider of [`BlockMode::Auto`] and the
     /// frame budget of [`FrameEncoder::code_frame_outer`].
-    outer: Box<dyn OuterLayer + Send>,
+    pub(crate) outer: Box<dyn OuterLayer + Send>,
     /// `λ*` of the last coded frame (0 for the gain search) — [`OuterLayer::commit`].
     last_lambda: f32,
     /// Condition of the `HullGg1::Log` floor search ("the reservoir is full", D-0141 ②),
@@ -1436,6 +1898,11 @@ pub struct FrameEncoder {
     pub(crate) abr_floor: (Option<FrameInput>, bool),
     /// Block type of the last coded granule (`temporal_post`, 16 §2.2; NORM at the start).
     prev_block: BlockType,
+    /// S-119 E1 (09 §6.13.6): C39 only on steady long granules — `on`, and per frame the
+    /// type before it and the next type if already decided (`stage`), and the current unit's
+    /// verdict (`true` = C39 off for it).
+    #[cfg(feature = "experiments")]
+    pub(crate) s119: (bool, BlockType, Option<BlockType>, bool),
     /// Per-granule rate-control records (tests only).
     #[cfg(test)]
     pub log: Vec<GranuleLog>,
@@ -1702,6 +2169,11 @@ impl GainMsPlan {
         }
     }
 
+    /// Unit `u`'s analysis without taking it (S-105: C98's need count of the S unit).
+    fn peek_an(&self, u: usize) -> Option<&Analysed> {
+        self.an.get(u).and_then(Option::as_ref)
+    }
+
     /// Unit `u`'s analysis for [`FrameEncoder::fit`] (once), `None` when not kept.
     fn take_an(&mut self, u: usize) -> Option<Analysed> {
         self.an.get_mut(u).and_then(Option::take)
@@ -1733,7 +2205,79 @@ pub(crate) struct SplitRec {
 }
 
 /// A frame after the hybrid filterbank and lowpass, before rate control
-/// ([`FrameEncoder::stage`]).
+/// (`FrameEncoder::stage`).
+/// S-108 (design 10 §4.9) C111 the need draw — P-23 form 5: a unit's need is the rate at
+/// its mask-level gain `gg0`, counted once before its gain search (the coder's own count, not
+/// PE); the unit draws `clamp(need − usual·budget, 0, allowance)` from the reservoir, where
+/// `usual` is a per-rate constant (‰ of the unit's budget). The frame's allowance is
+/// `min(cap, 8·(q − keep))` (a constant floor `keep` instead of the 80 % vault, a constant cap
+/// per frame); an all-long frame that starts below `refill` bytes and drew nothing gives back
+/// `min(8·slots/repay, 8·(refill − q))` bits (repayment). Level rules and constants only — no
+/// λ, no iteration, no look-ahead, no carry-over of the need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct S108Need {
+    /// `usual` in ‰ of the unit's budget.
+    pub usual: u16,
+    /// Frame cap of the drawn bits.
+    pub cap: u32,
+    /// Reservoir floor (bytes) the draw leaves.
+    pub keep: u32,
+    /// Refill level (bytes) under which long frames repay.
+    pub refill: u32,
+    /// Repayment per frame = `8·slots / repay` bits.
+    pub repay: u8,
+    /// C112 (P-23 form 2): instead of the need count, each granule of the frame draws a fixed
+    /// number of bits by its detector change — `bits[k]` for the highest `edges[k]` dB the
+    /// granule's change reaches (a constant table per rate; nothing below `edges[0]`).
+    pub rise: Option<RiseTable>,
+}
+
+/// S-108 C112: the change-step table of [`S108Need::rise`] (per-rate constants).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiseTable {
+    /// Change steps in dB, increasing.
+    pub edges: [u8; 3],
+    /// Bits drawn by a granule at each step.
+    pub bits: [u16; 3],
+}
+
+impl RiseTable {
+    /// The bits one granule draws for its change `db`.
+    fn of(&self, db: f32) -> u32 {
+        let mut b = 0;
+        for (&e, &x) in self.edges.iter().zip(&self.bits) {
+            if db >= f32::from(e) {
+                b = u32::from(x);
+            }
+        }
+        b
+    }
+}
+
+/// S-108: a granule's detector change — the largest over channels of `10·log10(post/pre)` of
+/// the (b2) gate sums, 60 when the pre window is silent, 0 without an onset energy.
+fn rise_of(info: &[AttackInfo]) -> f32 {
+    info.iter()
+        .map(|a| {
+            if a.gate_post <= 0.0 {
+                0.0
+            } else if a.gate_pre <= 0.0 {
+                60.0
+            } else {
+                (10.0 * crate::blocks::log2(a.gate_post / a.gate_pre) * core::f32::consts::LOG10_2)
+                    .clamp(0.0, 60.0)
+            }
+        })
+        .fold(0.0, f32::max)
+}
+
+/// S-108 census: a granule's change in whole dB (0…60).
+#[cfg(feature = "experiments")]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0..=60
+fn rise_byte(db: f32) -> u32 {
+    db.clamp(0.0, 60.0) as u32
+}
+
 struct Staged {
     xr: [[[f32; 576]; 2]; 2],
     bt: [BlockType; 2],
@@ -1744,6 +2288,8 @@ struct Staged {
     /// [`Queued::strong`] per granule (10 §4.8.7 C31).
     #[cfg(feature = "experiments")]
     strong: [bool; 2],
+    /// [`Queued::rise_db`] per granule (S-108).
+    rise: [f32; 2],
 }
 
 /// Analysis and band mask of a gain-search granule/channel for the hole filling (14 §3.6).
@@ -1825,6 +2371,9 @@ impl FrameEncoder {
             ms_corr_run: 0,
             #[cfg(feature = "experiments")]
             ms_corr_trace: None,
+            ms_rho: stereo::RhoRule::DEFAULT,
+            #[cfg(feature = "experiments")]
+            ms_stats_trace: None,
             ms_guard: cfg.ms_guard,
             #[cfg(feature = "experiments")]
             ms_guard_trace: None,
@@ -1841,6 +2390,222 @@ impl FrameEncoder {
             vbr_kf: cfg.vbr_kf,
             vbr_kf_state: (0, 0, 0, 0),
             vbr_hf_keep: None,
+            hf21: None,
+            #[cfg(feature = "experiments")]
+            hf21_pulls: 0,
+            #[cfg(feature = "experiments")]
+            hole_census: None,
+            #[cfg(feature = "experiments")]
+            hole_stash: None,
+            #[cfg(feature = "experiments")]
+            flip_census: None,
+            #[cfg(feature = "experiments")]
+            flip_stash: None,
+            #[cfg(feature = "experiments")]
+            flip_prev: [[0; 5]; 2],
+            #[cfg(feature = "experiments")]
+            flip_slot: 0,
+            #[cfg(test)]
+            plan_log: None,
+            hf_keep: None,
+            keep_age: [[255; 22]; 2],
+            keep_now: 0,
+            #[cfg(feature = "experiments")]
+            keep_hits: [0; 3],
+            rescue: None,
+            rescue_prev: [0; 2],
+            #[cfg(feature = "experiments")]
+            rescue_hits: 0,
+            hf21_guard: None,
+            hf21_slot: ([0; 2], [i32::MIN; 2]),
+            hf21_now: (false, 0),
+            hf21_att: None,
+            att_cut: None,
+            hf21_att_slot: ([0; 2], [false; 2]),
+            eff: (false, None, None),
+            #[cfg(feature = "experiments")]
+            eff_stats: (0, 0),
+            #[cfg(feature = "experiments")]
+            s91: (None, None, false),
+            #[cfg(feature = "experiments")]
+            s91_dbar: 0.0,
+            #[cfg(feature = "experiments")]
+            s91_stats: (0, 0, 0),
+            #[cfg(feature = "experiments")]
+            s92: None,
+            #[cfg(feature = "experiments")]
+            s92_state: ([false; 2], false, [i32::MAX; 2], 0),
+            #[cfg(feature = "experiments")]
+            s92_stats: (0, 0),
+            #[cfg(feature = "experiments")]
+            fid: (None, None),
+            #[cfg(feature = "experiments")]
+            s118: None,
+            #[cfg(feature = "experiments")]
+            s118_floor: None,
+            #[cfg(feature = "experiments")]
+            s118_smr: false,
+            #[cfg(feature = "experiments")]
+            s118_keep: false,
+            #[cfg(feature = "experiments")]
+            s118_census: None,
+            #[cfg(feature = "experiments")]
+            fid_scale: 1.0,
+            #[cfg(feature = "experiments")]
+            fid_stats: (0, 0),
+            #[cfg(feature = "experiments")]
+            s94: (None, None),
+            #[cfg(feature = "experiments")]
+            s94_state: (false, [0; 2]),
+            #[cfg(feature = "experiments")]
+            s94_stats: (0, 0),
+            #[cfg(feature = "experiments")]
+            s95: (false, None, false),
+            #[cfg(feature = "experiments")]
+            s95_last: None,
+            #[cfg(feature = "experiments")]
+            s95_stats: (0, 0),
+            #[cfg(feature = "experiments")]
+            s96_onset: None,
+            #[cfg(feature = "experiments")]
+            s96_prev_short: false,
+            #[cfg(feature = "experiments")]
+            s96_quiet: None,
+            #[cfg(feature = "experiments")]
+            s96_sbg: None,
+            s109_scale0: false,
+            s109_keep: 0,
+            s114_guard: 0,
+            s111_edge: None,
+            s113_depth: 0,
+            #[cfg(feature = "experiments")]
+            s109_census: None,
+            #[cfg(feature = "experiments")]
+            s96_low: None,
+            #[cfg(feature = "experiments")]
+            s96_silence: 0,
+            #[cfg(feature = "experiments")]
+            s96_prev_used: None,
+            #[cfg(feature = "experiments")]
+            s96_silence_hits: 0,
+            #[cfg(feature = "experiments")]
+            s96_late: false,
+            #[cfg(feature = "experiments")]
+            s96_low_gate: 0,
+            #[cfg(feature = "experiments")]
+            s96_low_hits: 0,
+            #[cfg(feature = "experiments")]
+            s97: None,
+            #[cfg(feature = "experiments")]
+            s97_water: (0, 0),
+            #[cfg(feature = "experiments")]
+            s97_last: 0,
+            #[cfg(feature = "experiments")]
+            s97_stats: [0; 7],
+            s98: None,
+            #[cfg(feature = "experiments")]
+            s99: None,
+            #[cfg(feature = "experiments")]
+            s99_state: (u32::MAX, u32::MAX, [false; 2]),
+            #[cfg(feature = "experiments")]
+            s99_stats: (0, 0),
+            #[cfg(feature = "experiments")]
+            s100: None,
+            #[cfg(feature = "experiments")]
+            s100_prev_e: 0.0,
+            #[cfg(feature = "experiments")]
+            s100_hold: [false; 2],
+            #[cfg(feature = "experiments")]
+            s100_held: 0,
+            #[cfg(feature = "experiments")]
+            am_look: None,
+            #[cfg(feature = "experiments")]
+            am_look_stats: (0, 0),
+            am_dl: 0,
+            #[cfg(feature = "experiments")]
+            s101_fit: None,
+            #[cfg(feature = "experiments")]
+            s101_head: (None, 0),
+            #[cfg(feature = "experiments")]
+            s102_lhead: (None, 0),
+            #[cfg(feature = "experiments")]
+            s101_split: None,
+            #[cfg(feature = "experiments")]
+            s101_split_stats: (0, 0),
+
+            #[cfg(feature = "experiments")]
+            s98_stats: [0; 3],
+            s98_prep: None,
+            cur_gr: 0,
+            s98_prep_m: None,
+            s105_guard: None,
+            #[cfg(feature = "experiments")]
+            s105_held: 0,
+            s105_reuse: false,
+            #[cfg(feature = "experiments")]
+            s105_census: None,
+            #[cfg(feature = "experiments")]
+            s105_row: [0; 5],
+            #[cfg(feature = "experiments")]
+            s105_gran: 0,
+            #[cfg(feature = "experiments")]
+            s106_expo: None,
+            #[cfg(feature = "experiments")]
+            s106_held: 0,
+            #[cfg(feature = "experiments")]
+            s106_level: None,
+            #[cfg(feature = "experiments")]
+            s106_level_ok: true,
+            #[cfg(feature = "experiments")]
+            s106_lvl_held: 0,
+            s107_cap: None,
+            #[cfg(feature = "experiments")]
+            s121_cap: None,
+            s123: None,
+            s123_prev: [None; 2],
+            s125_rest: None,
+            s125_rise: 0.0,
+            #[cfg(feature = "experiments")]
+            s125_rested: 0,
+            s132: None,
+            s132_kept: None,
+            #[cfg(feature = "experiments")]
+            s132_stats: [0; 4],
+            #[cfg(feature = "experiments")]
+            s130_ra: false,
+            #[cfg(feature = "experiments")]
+            s130_stats: [0; 10],
+            #[cfg(feature = "experiments")]
+            s130_an: None,
+            #[cfg(all(test, feature = "experiments"))]
+            s130_log: Vec::new(),
+            #[cfg(feature = "experiments")]
+            s107_capped: 0,
+            #[cfg(feature = "experiments")]
+            s108_census: None,
+            #[cfg(feature = "experiments")]
+            s128_draws: alloc::vec::Vec::new(),
+            s108: None,
+            s108_allow: 0,
+            #[cfg(feature = "experiments")]
+            s108_extra: 0,
+            #[cfg(feature = "experiments")]
+            s108_frame_extra: 0,
+            #[cfg(feature = "experiments")]
+            s108_stats: [0; 4],
+            #[cfg(feature = "experiments")]
+            s108_carry: None,
+            #[cfg(feature = "experiments")]
+            s108_withheld: 0,
+            #[cfg(feature = "experiments")]
+            s96_stats: (0, 0, 0),
+            #[cfg(feature = "experiments")]
+            hf21_skips: [0; 5],
+            #[cfg(feature = "experiments")]
+            hf21_att_skips: 0,
+            reach: None,
+            #[cfg(feature = "experiments")]
+            attack_shape: (None, None),
             hf_guard: ([BlockType::Normal; 2], 0, 0),
             gain_ms_stats: crate::stereo::GainMsStats::default(),
             #[cfg(all(test, feature = "experiments"))]
@@ -1911,6 +2676,8 @@ impl FrameEncoder {
             #[cfg(feature = "experiments")]
             abr_floor: (None, false),
             prev_block: BlockType::Normal,
+            #[cfg(feature = "experiments")]
+            s119: (false, BlockType::Normal, None, false),
             #[cfg(test)]
             log: Vec::new(),
             #[cfg(test)]
@@ -1939,8 +2706,8 @@ impl FrameEncoder {
         }
     }
 
-    /// The block decider of [`BlockMode::Auto`] (tests: traces, 11 §8 ⑪ ⑬).
-    #[cfg(test)]
+    /// The block decider of [`BlockMode::Auto`] (tests: traces, 11 §8 ⑪ ⑬; task E-97: CBR 320's
+    /// (b2) gate).
     pub fn decider_mut(&mut self) -> Option<&mut (dyn BlockDecider + Send + 'static)> {
         self.outer.decider_mut()
     }
@@ -2078,7 +2845,13 @@ impl FrameEncoder {
         if self.normal.is_some() {
             return self.normal_ready();
         }
-        self.queue.len() >= ngr
+        // S-99 C101: the frame waits for `k` more granules (look-ahead only — the coding of
+        // every frame is the same as without the wait).
+        #[cfg(feature = "experiments")]
+        let ngr_wait = ngr + self.am_look.map_or(0, |(k, _)| usize::from(k));
+        #[cfg(not(feature = "experiments"))]
+        let ngr_wait = ngr;
+        self.queue.len() >= ngr_wait
             && self
                 .queue
                 .iter()
@@ -2109,6 +2882,20 @@ impl FrameEncoder {
                 [[0.0; 32]; 18]
             }
         })
+    }
+
+    /// 10 §4.8.7 C31 (S-51): whether the previous granule's detector output passes the draw
+    /// strength gate; S-108: its change in dB ([`rise_of`]). Task E-97: the change in both
+    /// builds (CBR 320's C112 and S-125 read it), the draw strength still an experiment.
+    fn mark_prev(&mut self, info: &[AttackInfo]) {
+        let n = self.queue.len();
+        self.queue[n - 2].rise_db = rise_of(info);
+        #[cfg(feature = "experiments")]
+        if let Some(t) = crate::attack::draw_gate_of_db(self.cfg.short_draw_gate) {
+            self.queue[n - 2].strong = info
+                .iter()
+                .any(|a| a.gate_post > 0.0 && (a.pre_gate_passes(t) || a.pre_gate_hf_passes(t)));
+        }
     }
 
     /// Analysis, model, detector and decider of one granule (design 11 §2–§5).
@@ -2196,16 +2983,9 @@ impl FrameEncoder {
         self.queue.push_back(q);
         #[cfg(feature = "experiments")]
         self.hf_tonal_guard(have, &mut info);
-        // 10 §4.8.7 C31 (S-51): the info is of the previous granule (as below).
-        #[cfg(feature = "experiments")]
-        if let (true, Some(t)) = (
-            have,
-            crate::attack::draw_gate_of_db(self.cfg.short_draw_gate),
-        ) {
-            let n = self.queue.len();
-            self.queue[n - 2].strong = info[..nch]
-                .iter()
-                .any(|a| a.gate_post > 0.0 && (a.pre_gate_passes(t) || a.pre_gate_hf_passes(t)));
+        // 10 §4.8.7 C31 (S-51) and S-108: the previous granule's draw strength and change.
+        if have {
+            self.mark_prev(&info[..nch]);
         }
         #[cfg(feature = "experiments")]
         if self.normal.is_some() {
@@ -2218,6 +2998,9 @@ impl FrameEncoder {
             self.outer.push_granule(&GranuleInfo { attack: info, pe });
             while let Some(bt) = self.outer.pop_block() {
                 if let Some(q) = self.queue.iter_mut().find(|q| q.block.is_none()) {
+                    // R-62: the analysis plan's long flip (no plan: the input).
+                    #[cfg(feature = "experiments")]
+                    let bt = crate::r62::block(q.g, bt);
                     q.block = Some(bt);
                 }
             }
@@ -2334,6 +3117,24 @@ impl FrameEncoder {
     /// [`FrameEncoder::cap`] with 09 §6.10.3 C28 (S-47): a SHORT granule takes
     /// `quant_shape_short` when set (gain search path only — the hull paths keep `cap`).
     fn cap_bt(&self, bt: BlockType) -> InitRule {
+        // 09 §6.10.4 (S-84, C76): the attack granules' own shaping.
+        #[cfg(feature = "experiments")]
+        {
+            let k = match bt {
+                // S-98 C99: a dense SHORT run keeps the stream's SHORT shaping.
+                BlockType::Short if self.s99.is_some() && self.s99_state.2[self.iso.0 & 1] => None,
+                BlockType::Short => self.attack_shape.0,
+                BlockType::Start | BlockType::Stop => self.attack_shape.1,
+                BlockType::Normal => None,
+            };
+            if let Some(k) = k {
+                return if k >= 8 {
+                    InitRule::Mask
+                } else {
+                    InitRule::Shaped(k)
+                };
+            }
+        }
         #[cfg(feature = "experiments")]
         if let (BlockType::Short, Some(k)) = (bt, self.cfg.quant_shape_short) {
             return if k >= 8 {
@@ -2386,12 +3187,8 @@ impl FrameEncoder {
     ) -> (Analysed, [f32; MAX_BANDS]) {
         let row = self.cfg.sfb_row;
         let short = bt == BlockType::Short;
-        let sbg = if short {
-            rate::subblock_gains(x)
-        } else {
-            [0; 3]
-        };
-        let lay = Layout::new(row, bt, sbg);
+        let (sbg, edge) = self.short_gains(x, bt);
+        let lay = self.edge_layout(row, bt, sbg, edge);
         let an = Analysed::with_layout(xh, lay);
         // 09 §5.1 / 11 §7.1: M_b = ratio_b · E_b (long band 21 uses band 20's ratio; short
         // band 3s + w uses window w's sfb s ratio, sfb 12 that of sfb 11).
@@ -2422,6 +3219,13 @@ impl FrameEncoder {
             }
             _ => model(&an),
         };
+        // S-93 C86 (14 §2.4.10): the even margin — the mask `m` dB lower in every band.
+        #[cfg(feature = "experiments")]
+        let mask = if self.fid.0.is_some() {
+            mask.map(|v| v * self.fid_scale)
+        } else {
+            mask
+        };
         // 11 §7.2.1 (S-50, C30 ②): window gains from the noise targets — the mask and
         // the band energies do not depend on `sbg`, only the layout is rebuilt.
         // C30 ②b (the 96 segment's default since E-26) is read in every build.
@@ -2429,7 +3233,11 @@ impl FrameEncoder {
         let target = self.cfg.sbg_target;
         #[cfg(not(feature = "experiments"))]
         let target = false;
-        if short && (target || self.cfg.sbg_pre_boost != 0) {
+        #[cfg(feature = "experiments")]
+        let sbg_cap = self.s96_sbg;
+        #[cfg(not(feature = "experiments"))]
+        let sbg_cap: Option<u8> = None;
+        if short && (target || self.cfg.sbg_pre_boost != 0 || sbg_cap.is_some()) {
             #[cfg(feature = "experiments")]
             let mut sbg = if target {
                 rate::subblock_gains_target(&an, &mask)
@@ -2439,7 +3247,20 @@ impl FrameEncoder {
             #[cfg(not(feature = "experiments"))]
             let mut sbg = an.lay.sbg;
             rate::boost_pre_windows(&mut sbg, x, self.cfg.sbg_pre_boost);
-            let an = Analysed::with_layout(xh, Layout::new(row, bt, sbg));
+            // S-96 C94 (14 §2.4.13): no window more than `k` steps (12k dB) finer than the
+            // loudest — the window energies decide, as in 11 §7.2 (no PE).
+            if let Some(k) = sbg_cap {
+                for g in &mut sbg {
+                    *g = (*g).min(k);
+                }
+            }
+            // S-111 W1: the zeroed windows before the edge keep no window gain on any path.
+            for (w, g) in sbg.iter_mut().enumerate() {
+                if edge & (1 << w) != 0 {
+                    *g = 0;
+                }
+            }
+            let an = Analysed::with_layout(xh, self.edge_layout(row, bt, sbg, edge));
             return (an, mask);
         }
         (an, mask)
@@ -2454,13 +3275,46 @@ impl FrameEncoder {
         x: &[f32; 576],
         bt: BlockType,
     ) -> (Layout, [f32; MAX_BANDS]) {
-        let sbg = if bt == BlockType::Short {
-            rate::subblock_gains(x)
-        } else {
-            [0; 3]
-        };
-        let lay = Layout::new(self.cfg.sfb_row, bt, sbg);
+        let (sbg, edge) = self.short_gains(x, bt);
+        let lay = self.edge_layout(self.cfg.sfb_row, bt, sbg, edge);
         (lay, rate::band_energies(xh, &lay))
+    }
+
+    /// The window gains of a granule (11 §7.2; LONG/START/STOP: none) and, with S-111 W1,
+    /// its attack edge window (0 = none).
+    fn short_gains(&self, x: &[f32; 576], bt: BlockType) -> ([u8; 3], u8) {
+        if bt != BlockType::Short {
+            return ([0; 3], 0);
+        }
+        // S-111 W1 + S-113 G1 (task E-96: both builds, CBR 320's default).
+        #[allow(unused_mut)]
+        let (mut sbg, edge) = match self.s111_edge {
+            Some(e) => rate::edge_gains(x, e, self.s113_depth),
+            None => (rate::subblock_gains(x), 0),
+        };
+        // R-64: the analysis arms' window gains (none set: unchanged).
+        #[cfg(feature = "experiments")]
+        crate::r64::sbg_adj(&mut sbg, x);
+        (sbg, edge)
+    }
+
+    /// [`FrameEncoder::layout`] with S-111 W1's edge.
+    fn edge_layout(&self, row: usize, bt: BlockType, sbg: [u8; 3], edge: u8) -> Layout {
+        let mut lay = self.layout(row, bt, sbg);
+        lay.pre_edge = edge;
+        lay
+    }
+
+    /// The granule layout of the frame coder: [`Layout::new`] with (tasks E-94·E-94b) the
+    /// region search of the configuration.
+    fn layout(&self, row: usize, bt: BlockType, sbg: [u8; 3]) -> Layout {
+        let mut lay = Layout::new(row, bt, sbg);
+        lay.region_search = self.cfg.region_search;
+        // S-109 C114 + S-114 guard (task E-96: both builds, CBR 320's default).
+        lay.short_scale0 = self.s109_scale0;
+        lay.short_scale0_keep = self.s109_keep;
+        lay.short_scale0_guard = self.s114_guard;
+        lay
     }
 
     /// The second half of [`FrameEncoder::prepare`] with a given mask (M/S frames: the
@@ -2475,6 +3329,9 @@ impl FrameEncoder {
         let short = an.lay.is_short();
         let sbg = an.lay.sbg;
         let lay = an.lay;
+        // R-62: the analysis plan's band-group mask offsets (no plan: the input).
+        #[cfg(feature = "experiments")]
+        let mask = crate::r62::mask_adj(&lay, mask);
         let m21 = w21.init_mask(&lay, &mask);
         let init = match cap {
             InitRule::Capped(l) if crate::EXPERIMENTS => rate::init_capped(&an, &m21, row, Some(l)),
@@ -2483,6 +3340,22 @@ impl FrameEncoder {
             #[cfg(feature = "experiments")]
             InitRule::Grouped(h) => rate::init_grouped(&an, &m21, row, h),
             _ => rate::init(&an, &m21, row),
+        };
+        // R-64: arm (b) and the mask capture (nothing set: unchanged).
+        // S-109 C114 (11 §7.3.1): a SHORT start at scale 1 re-expressed at scale 0.
+        #[cfg(feature = "experiments")]
+        let init = {
+            let mut init = init;
+            crate::r64::init_adj(&lay, &mut init);
+            crate::r64::capture(&lay, init.scale, &an.energy, &mask);
+            init
+        };
+        // S-109 C114 and S-111 W1 (task E-96: both builds, CBR 320's default).
+        let init = {
+            let mut init = init;
+            rate::short_scale0(&lay, &mut init);
+            rate::edge_sf(&lay, &mut init);
+            init
         };
         let sfc = represent_init(&init, row, short, sbg);
         Prepared {
@@ -2532,6 +3405,10 @@ impl FrameEncoder {
         let row = self.cfg.sfb_row;
         let short = bt == BlockType::Short;
         self.hole_prep = None;
+        #[cfg(feature = "experiments")]
+        {
+            self.s130_an = None;
+        }
         #[allow(unused_mut)]
         let mut xh = if short { reorder_short(x, row) } else { *x };
         // G1 (12 §3.2.1 (ii), E-06h): the bands 12 §2.3.1 zeroed are coded zero at every gain
@@ -2580,23 +3457,39 @@ impl FrameEncoder {
             init,
             sfc,
         } = match mask {
-            None if self.vbr_scale.is_none() => self.prepare(&xh, x, bt, ratio),
+            None if self.vbr_scale.is_none() && !self.hf21_on() && !self.s94_now() => {
+                self.prepare(&xh, x, bt, ratio)
+            }
             // 17 §10.5: VBR scales the whole mask `M' = 2^{L/1024}·M` after it is made.
             None => {
                 let (an, m) = self.band_mask(&xh, x, bt, ratio);
-                Self::prepare_masked(
-                    an,
-                    self.vbr_masked(m, bt, ch),
-                    self.init_cost(),
-                    self.cap_bt(bt),
-                )
+                let m = self.vbr_hf21_masked(&an, m, bt, ch);
+                Self::prepare_masked(an, m, self.init_cost(), self.cap_bt(bt))
             }
-            Some(m) => Self::prepare_masked(
-                an.unwrap_or_else(|| self.band_mask(&xh, x, bt, ratio).0),
-                self.vbr_masked(*m, bt, ch),
-                self.init_cost(),
-                self.cap_bt(bt),
-            ),
+            Some(m) => {
+                // S-105 ①: C98's need count already prepared this S unit (task E-96: both
+                // builds).
+                let kept = match (ch, self.s98_prep.take()) {
+                    (1, Some((g, p))) if g == self.cur_gr && !short => Some(p),
+                    (1, _) => None,
+                    (_, kept) => {
+                        // Not the S unit: the kept preparation waits for it; the M unit may
+                        // have its own from C107.
+                        self.s98_prep = kept;
+                        match self.s98_prep_m.take() {
+                            Some((g, p)) if g == self.cur_gr && !short => Some(p),
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(p) = kept {
+                    p
+                } else {
+                    let an = an.unwrap_or_else(|| self.band_mask(&xh, x, bt, ratio).0);
+                    let m = self.vbr_hf21_masked(&an, *m, bt, ch);
+                    Self::prepare_masked(an, m, self.init_cost(), self.cap_bt(bt))
+                }
+            }
         };
         // VBR first pass (17 §10.5, E-11a implementation choice): a band under the scaled
         // mask (`zero_b` of `init`) is coded zero, as G1 does (its lines are 0 before the
@@ -2614,6 +3507,105 @@ impl FrameEncoder {
             (p.an, p.init, p.sfc)
         } else {
             (an, init, sfc)
+        };
+        // 14 §3.2.4 (S-80, measurement only): sfb 17–20 at the closed-form start.
+        #[cfg(feature = "experiments")]
+        if self.hole_census.is_some() && !short && lay.bands() > 21 {
+            let tot: f32 = an.energy[..lay.bands()].iter().sum();
+            let g = if init.scale { 4 } else { 2 };
+            let mut st = [(false, false, false); 4];
+            for (k, b) in (17..=20).enumerate() {
+                let need = i32::from(init.gg0) - 210 - init.e_star[b];
+                st[k] = (
+                    init.zero[b],
+                    need > g * i32::from(lay.sfmax(b)),
+                    an.energy[b] > 1e-6 * tot && an.energy[b] > 0.0,
+                );
+            }
+            self.hole_stash = Some(st);
+        }
+        // 14 §3.2.5 (S-83, measurement only): sfb 17–21 at the closed-form start.
+        #[cfg(feature = "experiments")]
+        if self.flip_census.is_some() && !short && lay.bands() > 21 {
+            let tot: f32 = an.energy[..lay.bands()].iter().sum();
+            let g = if init.scale { 4 } else { 2 };
+            let mut st = [(false, false, false, false); 5];
+            for (k, b) in (17..=21).enumerate() {
+                let need = i32::from(init.gg0) - 210 - init.e_star[b];
+                st[k] = (
+                    init.zero[b],
+                    b < 21 && need > g * i32::from(lay.sfmax(b)),
+                    an.energy[b] > 1e-6 * tot && an.energy[b] > 0.0,
+                    an.energy[b] >= 0.1 * mask[b],
+                );
+            }
+            self.flip_stash = Some(st);
+            self.flip_slot = ch & 1;
+        }
+        // 14 §2.4 (S-79, C70): sfb 21's start-gain pull on the closed-form start (task E-89:
+        // both builds).
+        // Task E-92: the S-82 guards in both builds.
+        let pull_ok = self.hf21_pull_ok(ch, bt);
+        let gg0_before = init.gg0;
+        let (init, sfc) = match self.hf21 {
+            Some(h) if !short && pull_ok => {
+                let mut init = init;
+                if h.pull_init(&an, &mask, &mut init) {
+                    #[cfg(feature = "experiments")]
+                    {
+                        self.hf21_pulls += 1;
+                    }
+                    let sfc = represent_init(&init, row, short, lay.sbg);
+                    (init, sfc)
+                } else {
+                    (init, sfc)
+                }
+            }
+            _ => (init, sfc),
+        };
+        let pulled = i32::from(gg0_before) - i32::from(init.gg0);
+        // 14 §3.2.4.2 (S-82): the reach of SFMAX-blocked rescued bands (task E-92: both builds).
+        let (init, sfc) = match self.reach {
+            Some(r) if !short && self.hf21_now.1 != 0 => {
+                let mut init = init;
+                if r.apply(&mut init, &an.lay, self.hf21_now.1) {
+                    #[cfg(feature = "experiments")]
+                    {
+                        self.hf21_skips[4] += 1;
+                    }
+                    let sfc = represent_init(&init, row, short, an.lay.sbg);
+                    (init, sfc)
+                } else {
+                    (init, sfc)
+                }
+            }
+            _ => (init, sfc),
+        };
+        // 14 §3.2.5 (S-83): (A) the high-band hold at the start (task E-93: both builds).
+        let (init, sfc) = {
+            self.keep_now = 0;
+            match self.hf_keep {
+                Some(k) if !short => {
+                    let mut init = init;
+                    let gg0 = init.gg0;
+                    match k.apply_start(&an, &mut init, self.keep_held(ch)) {
+                        Some(kept) => {
+                            self.keep_now = kept;
+                            #[cfg(feature = "experiments")]
+                            {
+                                self.keep_hits[0] += u64::from(kept.count_ones());
+                                self.keep_hits[1] += u64::from(init.gg0 != gg0);
+                            }
+                            #[cfg(not(feature = "experiments"))]
+                            let _ = gg0;
+                            let sfc = represent_init(&init, row, short, an.lay.sbg);
+                            (init, sfc)
+                        }
+                        None => (init, sfc),
+                    }
+                }
+                _ => (init, sfc),
+            }
         };
         // 09 §6.9 (E-05j, measurement only): the Annex C loops on the same analysis, mask
         // and budget as the gain search (ⓐ ⓔ).
@@ -2649,7 +3641,11 @@ impl FrameEncoder {
         };
         // 09 §6.13.1 C39 (S-55): the gain–scalefactor shift before the gain search (both
         // builds since E-31).
-        let (init, sfc) = if self.cfg.gg_shift > 0 && !short {
+        #[cfg(feature = "experiments")]
+        let e1_off = self.s119.3;
+        #[cfg(not(feature = "experiments"))]
+        let e1_off = false;
+        let (init, sfc) = if self.cfg.gg_shift > 0 && !short && !e1_off {
             let mut init = init;
             rate::gg_sf_shift(&an, &mut init, self.cfg.gg_shift);
             let sfc = represent_init(&init, row, short, an.lay.sbg);
@@ -2725,22 +3721,113 @@ impl FrameEncoder {
                 init,
             });
         }
+        // S-101 C104 (14 §2.4.18): once, before the gain search — a SHORT granule's shape may
+        // not lift the quantiser-range floor more than `h` steps over the flat one.
+        #[cfg(feature = "experiments")]
+        let sfc = match self.s101_head.0 {
+            Some(h) if short => match rate::short_headroom(&an, &sfc, i32::from(h)) {
+                Some(s2) => {
+                    self.s101_head.1 += 1;
+                    s2
+                }
+                None => sfc,
+            },
+            _ => sfc,
+        };
+        // S-102 C106 (14 §2.4.19): the same headroom for a long granule.
+        #[cfg(feature = "experiments")]
+        let sfc = match self.s102_lhead.0 {
+            Some(h) if !short => match rate::long_headroom(&an, &sfc, i32::from(h)) {
+                Some(s2) => {
+                    self.s102_lhead.1 += 1;
+                    s2
+                }
+                None => sfc,
+            },
+            _ => sfc,
+        };
+        // S-108 C111: the unit's need, counted once at its mask-level gain, draws from the
+        // frame's allowance before the gain search (the search runs once, as always).
+        #[cfg(feature = "experiments")]
+        let budget = match self.s108 {
+            Some(n) if self.s108_allow > 0 && !self.vbr_direct => {
+                let gg = i32::from(init.gg0).max(rate::over_floor(&an, &sfc));
+                let need = rate::rate_at(&an, &sfc, gg.min(255), row).unwrap_or(0);
+                let usual = u32::try_from(u64::from(budget) * u64::from(n.usual) / 1000)
+                    .unwrap_or(u32::MAX);
+                // Within the unit's `part2_3_length` (12 bits).
+                let extra = need
+                    .saturating_sub(usual)
+                    .min(self.s108_allow)
+                    .min(MAX_PART23.saturating_sub(budget));
+                self.s108_allow -= extra;
+                self.s108_extra = extra;
+                budget + extra
+            }
+            _ => budget,
+        };
+        // R-72: the mid-band cap, once, before the gain search (nothing set: unchanged).
+        #[cfg(feature = "experiments")]
+        let (init, sfc) = {
+            let mut init = init;
+            if crate::r72::cap(&an.lay, &mut init) {
+                let sfc = represent_init(&init, row, short, an.lay.sbg);
+                (init, sfc)
+            } else {
+                (init, sfc)
+            }
+        };
+        // S-123 ⓑ (09 §6.14): once, before the gain search, the scalefactors down to `sf(ĝ)`
+        // at the gain predicted from the channel's previous long unit (task E-97: both builds,
+        // CBR 320's default `once:12:4` with the S-125 rest).
+        let (init, sfc) = match (self.s123, self.s123_prev[ch & 1]) {
+            (Some((true, m)), Some(off)) if !short && !self.vbr_direct && !self.s125_rests() => {
+                let mut init = init;
+                let fs = self.cfg.header.sample_rate_hz();
+                let ghat = (i32::from(init.gg0) + off).clamp(0, 255);
+                if crate::s123::once_sf(&an.lay, &mut init, ghat, m, fs) {
+                    let sfc = represent_init(&init, row, short, an.lay.sbg);
+                    (init, sfc)
+                } else {
+                    (init, sfc)
+                }
+            }
+            _ => (init, sfc),
+        };
         let search = if crate::EXPERIMENTS {
             self.cfg.gg_search
         } else {
             GgSearch::Smallest
         };
-        let f = match search {
+        // R-72: the unit's given steps or gain (nothing set: `None`, the search below).
+        #[cfg(feature = "experiments")]
+        let given = crate::r72::fit(&an, &sfc, init.gg0, init.scale, budget);
+        // R-73: the closed form over a band table (nothing set: `given`).
+        #[cfg(feature = "experiments")]
+        let given = given.or_else(|| crate::r72::table_fit(&an, &init, budget));
+        // S-123 ⓐ (09 §6.14): `gg` the only searched value, the scalefactors a function of it.
+        #[cfg(feature = "experiments")]
+        let given = match self.s123 {
+            Some((false, m)) if given.is_none() && !short && !self.vbr_direct => {
+                let fs = self.cfg.header.sample_rate_hz();
+                Some(crate::s123::enum_fit(&an, &init, budget, m, fs))
+            }
+            _ => given,
+        };
+        #[cfg(not(feature = "experiments"))]
+        let given = None;
+        let f = match (given, search) {
+            (Some(f), _) => f,
             // 17 §10.5: VBR reads `gg = gg0(M')` (searched upward only past 4095 bits).
-            _ if self.vbr_direct => rate::search_gg_vbr(&an, &sfc, init.gg0, budget, row),
-            GgSearch::Smallest => {
+            (None, _) if self.vbr_direct => rate::search_gg_vbr(&an, &sfc, init.gg0, budget, row),
+            (None, GgSearch::Smallest) => {
                 #[cfg(test)]
                 if self.no_b_prev {
                     self.b_prev[ch][k] = None;
                 }
                 rate::search_gg(&an, &sfc, init.gg0, budget, self.b_prev[ch][k], row)
             }
-            GgSearch::Fast(fast) => {
+            (None, GgSearch::Fast(fast)) => {
                 let (f, next) = rate::search_gg_fast(
                     &an,
                     &sfc,
@@ -2753,6 +3840,78 @@ impl FrameEncoder {
                 self.gg_hist[ch][k] = if f.fallback { None } else { next };
                 f
             }
+        };
+        // S-101 (14 §2.4.18, measurement only): did the unit stop under its budget because the
+        // next finer gain overflows the quantiser range (8206)?
+        #[cfg(feature = "experiments")]
+        if let Some(c) = self.s101_fit.as_mut() {
+            if self.vbr_direct && !f.fallback {
+                // VBR: `gg = gg0` unless the quantiser range pushed it up.
+                let k = match bt {
+                    BlockType::Normal => 0,
+                    BlockType::Short => 2,
+                    _ => 1,
+                };
+                c[k][0] += 1;
+                if f.gg > init.gg0 {
+                    c[k][1] += 1;
+                    let mut ix = [0i32; 576];
+                    if !rate::quantize(&an, i32::from(init.gg0), &f.sfc, row, &mut ix) {
+                        c[k][2] += 1;
+                        c[k][3] += u64::from(f.gg - init.gg0);
+                    }
+                }
+            } else if !f.fallback {
+                let k = match bt {
+                    BlockType::Normal => 0,
+                    BlockType::Short => 2,
+                    _ => 1,
+                };
+                let used = f.sfc.part2 + f.plan.bits;
+                c[k][0] += 1;
+                if used + 128 <= budget {
+                    c[k][1] += 1;
+                    let mut ix = [0i32; 576];
+                    if f.gg > 0 && !rate::quantize(&an, i32::from(f.gg) - 1, &f.sfc, row, &mut ix) {
+                        c[k][2] += 1;
+                        c[k][3] += u64::from(budget - used);
+                    }
+                }
+            }
+        }
+        // S-123 ⓑ: the channel's last long `gg − gg0`.
+        if self.s123.is_some() && !short && !f.fallback {
+            self.s123_prev[ch & 1] = Some(i32::from(f.gg) - i32::from(init.gg0));
+        }
+        // S-94 C88 (14 §2.4.11): the channel's last coded gain.
+        #[cfg(feature = "experiments")]
+        if self.s94.0.is_some() && !f.fallback {
+            self.s94_state.1[ch & 1] = f.gg;
+        }
+        // S-92 C85 (14 §2.4.9): the coded margin to the unpulled mask target.
+        #[cfg(feature = "experiments")]
+        if self.s92.is_some() && !f.fallback {
+            self.s92_state.2[ch & 1] = i32::from(gg0_before) - i32::from(f.gg);
+        }
+        // S-90 C81 (13 §13.2): not finer than the mask target by more than `δ` steps.
+        #[cfg(feature = "experiments")]
+        let f = match self.eff.1 {
+            Some(dl)
+                if !self.vbr_direct
+                    && !f.fallback
+                    && i32::from(f.gg) < i32::from(init.gg0) - i32::from(dl) =>
+            {
+                let used = f.plan.bits;
+                let g = rate::search_gg_vbr(&an, &sfc, init.gg0.saturating_sub(dl), budget, row);
+                if g.fallback {
+                    f
+                } else {
+                    self.eff_stats.0 += 1;
+                    self.eff_stats.1 += u64::from(used.saturating_sub(g.plan.bits));
+                    g
+                }
+            }
+            _ => f,
         };
         #[cfg(feature = "experiments")]
         if let Some(ghat) = ghat {
@@ -2770,9 +3929,18 @@ impl FrameEncoder {
         // is the gain the search settled on (a silent unit has no target).
         if let Some((v, n)) = self.leq.as_mut() {
             if !f.fallback && *n < v.len() && !init.zero[..an.lay.bands()].iter().all(|&z| z) {
-                v[*n] = crate::abr::L_PER_GG * (i32::from(f.gg) - i32::from(init.gg0));
+                let mut gg0 = i32::from(init.gg0);
+                // S-82 `leq_raw`: against the start before the C70 pull.
+                if self.hf21_guard.is_some_and(|g| g.leq_raw) {
+                    gg0 += pulled;
+                }
+                v[*n] = crate::abr::L_PER_GG * (i32::from(f.gg) - gg0);
                 *n += 1;
             }
+        }
+        // S-82 `afford`: the long granule's settled gain against its unpulled start.
+        if self.hf21_guard.is_some() && !short && !f.fallback {
+            self.hf21_slot.1[ch & 1] = i32::from(f.gg) - i32::from(init.gg0) - pulled;
         }
         let g = if f.fallback {
             self.b_prev[ch][k] = None;
@@ -2796,6 +3964,9 @@ impl FrameEncoder {
             }
             // 09 §6.5.1: once, at the gain the search settled on (the saving goes to the
             // next unit / the reservoir; the gain is not searched again).
+            // R-72: a unit with given steps keeps them.
+            #[cfg(feature = "experiments")]
+            let hole = hole || crate::r72::given();
             if let Some(set) = self.cfg.sf_repr.filter(|_| !hole) {
                 let gg = i32::from(g.gg);
                 let gr0 = self.repr_gr0.as_ref();
@@ -2807,11 +3978,23 @@ impl FrameEncoder {
                     g.plan = c.plan;
                 }
             }
+            // S-130 `ra` (09 §2.3.2): the analysis waits for the unit's last gain/scalefactor
+            // step (the caller's smoothing of granule 1), where the midpoint try runs.
+            #[cfg(feature = "experiments")]
+            if self.s130_ra {
+                self.s130_an = Some(Box::new(an.clone()));
+            }
             // 09 §6.13.2 C40 (S-55): energy-matched rounding of the high bands, inside the
             // granule's budget (the bit guard keeps the longest prefix that fits).
             if self.cfg.energy_match > 0 && !short && !hole && !self.em_frame_off() {
                 self.energy_match_granule(&an, &mut g, budget, row);
             }
+            // 14 §3.2.5 (S-83): (B) the band floor, once after quantisation (E-93: both builds).
+            if !short {
+                self.keep_floor(&an, &mut g, ch, budget, row);
+            }
+            #[cfg(feature = "experiments")]
+            crate::r72::record(&an.lay, &init, &g.sfc, g.gg, &g.ix);
             g
         };
         #[cfg(test)]
@@ -2854,7 +4037,57 @@ impl FrameEncoder {
                 u8::from(!f.fallback && i32::from(f.gg) <= rate::over_floor(&an, &sfc))
             },
         });
+        // S-97 C97 (14 §2.4.14): the unit's own first quantisation — its bands with noise
+        // above the mask (the operating point, not the mask's `gg0` — D-0487, D-0495).
+        #[cfg(feature = "experiments")]
+        if self.s97.is_some() {
+            self.s97_last = if f.fallback {
+                0
+            } else {
+                distorted_bands(&xh, &g, lay, &an, &mask)
+            };
+        }
         g
+    }
+
+    /// S-83 (14 §3.2.5): the bands of channel slot `ch` the hold may keep on.
+    fn keep_held(&self, ch: usize) -> u32 {
+        let Some(k) = self.hf_keep else {
+            return 0;
+        };
+        let ages = &self.keep_age[ch & 1];
+        (0..22)
+            .filter(|&b| ages[b] < k.age)
+            .fold(0, |m, b| m | (1 << b))
+    }
+
+    /// S-83 (14 §3.2.5): (B) the band floor on a coded long granule — all its lines or none,
+    /// inside the granule's budget.
+    fn keep_floor(&mut self, an: &Analysed, g: &mut Granule, ch: usize, budget: u32, row: usize) {
+        let Some(k) = self.hf_keep else {
+            return;
+        };
+        let lines = k.floor_lines(an, &g.ix, &g.sfc, i32::from(g.gg), self.keep_held(ch));
+        if lines.is_empty() {
+            return;
+        }
+        let mut ix = g.ix;
+        for &(i, _) in &lines {
+            ix[i] = if an.x[i] < 0.0 { -1 } else { 1 };
+        }
+        if let Some(plan) = huffman::plan_block(&ix, row, an.lay.block) {
+            if g.sfc.part2 + plan.bits <= budget {
+                g.ix = ix;
+                g.plan = plan;
+                #[cfg(feature = "experiments")]
+                {
+                    self.keep_hits[2] += lines.len() as u64;
+                }
+                for &(_, b) in &lines {
+                    self.keep_now |= 1 << b;
+                }
+            }
+        }
     }
 
     /// 09 §6.13.2 C40 (S-55): add the ±1 lines of [`rate::energy_match_lines`] — the longest
@@ -3017,6 +4250,60 @@ impl FrameEncoder {
         g
     }
 
+    /// Task E-94 (R-57 ②): a long granule's final Huffman plan with the region search
+    /// ([`huffman::refine_regions`]) when the configuration has it — the same values in fewer
+    /// (never more) bits, before the frame counts them. The gain search used it only where the
+    /// fixed rule missed the budget; the steps after it (representation, smoothing, filling)
+    /// price with the fixed rule.
+    /// S-130 `ra` (09 §2.3.2): one quantisation of `g` at its own gain and scalefactors with
+    /// the midpoint boundaries; kept when `part2 + part3 ≤ budget` (no new gain, no new
+    /// scalefactors, no second try). The census counts why it was not kept.
+    #[cfg(feature = "experiments")]
+    fn s130_try(&mut self, an: &Analysed, g: &mut Granule, budget: u32, row: usize, short: bool) {
+        let k = if short { 4 } else { 0 };
+        if g.ix.iter().all(|&v| v == 0) {
+            return;
+        }
+        self.s130_stats[k] += 1;
+        let mut ix = [0i32; 576];
+        // Census: whether the unit's values are still the plain ISO quantisation (another
+        // device — C40, the band floor — may have changed them).
+        if rate::quantize_with(an, i32::from(g.gg), &g.sfc, &mut ix, 0) && ix != g.ix {
+            self.s130_stats[8 + usize::from(short)] += 1;
+        }
+        let plan = if rate::quantize_with(an, i32::from(g.gg), &g.sfc, &mut ix, 1) {
+            huffman::plan_block(&ix, row, an.lay.block).map(|p| {
+                if self.cfg.region_search && an.lay.block == BlockType::Normal {
+                    huffman::refine_regions(&ix, row, p)
+                } else {
+                    p
+                }
+            })
+        } else {
+            None
+        };
+        let Some(plan) = plan else {
+            self.s130_stats[k + 3] += 1;
+            return;
+        };
+        let bits = g.sfc.part2 + plan.bits;
+        if bits > MAX_PART23 {
+            self.s130_stats[k + 3] += 1;
+        } else if bits > budget {
+            self.s130_stats[k + 2] += 1;
+        } else {
+            self.s130_stats[k + 1] += 1;
+            g.ix = ix;
+            g.plan = plan;
+        }
+    }
+
+    fn region_final(&self, g: &mut Granule) {
+        if self.cfg.region_search && g.plan.block == BlockType::Normal {
+            g.plan = huffman::refine_regions(&g.ix, self.cfg.sfb_row, g.plan);
+        }
+    }
+
     /// 09 §6.5.1 `sf_repr` of the gain search after the hole filling (14 §3.6, E-08d):
     /// what [`FrameEncoder::fit`] does when the filling is off.
     fn sf_repr_after(&self, g: &mut Granule, an: &Analysed, gr0: Option<&Scalefac>) {
@@ -3034,6 +4321,11 @@ impl FrameEncoder {
     /// `smooth` of 09 §6.5.2 on granule 1 `g` of the gain search (analysis and mask in
     /// `prep`) against granule 0's final representation `gr0` (`Simple` count, E-05h).
     fn smooth_gain(&self, g: &mut Granule, prep: &HolePrep, gr0: &Scalefac) {
+        // R-72: a unit with given steps keeps them.
+        #[cfg(feature = "experiments")]
+        if crate::r72::given() {
+            return;
+        }
         let c1 = smooth::Coded {
             ix: g.ix,
             gg: i32::from(g.gg),
@@ -3346,13 +4638,41 @@ impl FrameEncoder {
             ..frame
         };
         let budget = self.outer.decide(&f).budget_bits;
+        // S-90 C82 (13 §13.3): the reservoir draw from `⌊θ/10·Q_max⌋` instead of 0.8 — PE-free
+        // level rule (D-0151 ③); the extra on top of the 10 §4.4 draw.
+        #[cfg(feature = "experiments")]
+        let budget = match self.eff.2 {
+            Some(t) => {
+                let base = f.q.saturating_sub(f.max_begin * 4 / 5);
+                let more = f.q.saturating_sub(f.max_begin * u32::from(t) / 10);
+                (budget + 8 * more.saturating_sub(base)).min(8 * (f.q + f.slots))
+            }
+            None => budget,
+        };
+        // S-91 C84 (13 §14.3): the hull-cost draw — the frame's demand counted once moves its
+        // budget against the running mean, within the reservoir (PE-free, P-15 ②(a)).
+        #[cfg(feature = "experiments")]
+        let budget = match self.s91.1 {
+            Some(k) => self.hull_draw(st, &f, budget, k),
+            None => budget,
+        };
         #[cfg(feature = "experiments")]
         let budget = self.start_budget(st, &f, budget);
         let budget = self.short_rule_budget(st, &f, budget);
+        // S-99 C101 (14 §2.4.16): the look-ahead water raise (a level rule — D-0151 ③).
+        #[cfg(feature = "experiments")]
+        let budget = self.look_save(st, &f, budget);
+        // R-62: the analysis plan's frame delta (no plan: the input).
+        #[cfg(feature = "experiments")]
+        let budget = crate::r62::frame_budget(budget, f.q, f.slots, f.max_begin);
         // 14 §3.2.3 C38 (S-54): the bit guard — the reservoir at least half full.
         #[cfg(feature = "experiments")]
         {
             self.band_floor.1 = 2 * f.q >= f.max_begin;
+            // S-106 C109: the frame's reservoir level against `theta`%.
+            self.s106_level_ok = self
+                .s106_level
+                .is_none_or(|t| 100 * u64::from(f.q) >= u64::from(t) * u64::from(f.max_begin));
         }
         // D-0141 ② (the floor search of `HullGg1::Log` only at a full reservoir) was
         // withdrawn by D-0143 ①: as written (`q = Q_max`) it fails the E-05f acceptance, so
@@ -3363,8 +4683,89 @@ impl FrameEncoder {
             self.resv_full = crate::e05g_tests::resv_full(f.q, f.slots, f.max_begin);
         }
         debug_assert!(budget <= 8 * (f.q + f.slots));
+        // S-97 C97 (14 §2.4.14): the frame's water — `rho/8` of the reservoir above
+        // `⌊floor/10·Q_max⌋`, within what the frame may still take (a level rule, D-0151 ③).
+        #[cfg(feature = "experiments")]
+        if let Some((_, rho, floor, _)) = self.s97 {
+            let above = f.q.saturating_sub(f.max_begin * u32::from(floor) / 10);
+            let room = (8 * (f.q + f.slots)).saturating_sub(budget);
+            let ngr = u32::from(self.cfg.header.granules());
+            #[allow(clippy::cast_possible_truncation)] // ≤ 2
+            let units = ngr * self.cfg.channels as u32;
+            self.s97_water = (
+                (8 * above * u32::from(rho) / 8).min(room),
+                8 * f.slots / units.max(1),
+            );
+        }
+        #[cfg(feature = "experiments")]
+        let before = main.bit_len();
+        #[cfg(feature = "experiments")]
+        let water0 = self.s97_water.0;
+        // S-108 C111: the frame's allowance, or its repayment (task E-97: both builds — CBR
+        // 320's default C112 draw).
+        let budget = self.s108_frame(st, &f, budget);
+        // R-75: the analysis tool's final budget (nothing set: the input).
+        #[cfg(feature = "experiments")]
+        let budget = crate::r75::frame_final(budget, f.q, f.slots, f.max_begin);
+        // S-108 census: the frame's need, counted before the frame is coded.
+        #[cfg(feature = "experiments")]
+        let s108_row = self
+            .s108_census
+            .is_some()
+            .then(|| self.s108_row(st, &f, budget));
         self.code_staged(header, st, budget, si, main);
+        // S-108 C111: the frame's budget with the extras its units drew; the census row.
+        #[cfg(feature = "experiments")]
+        let budget = self.s108_frame_end(budget, s108_row, main.bit_len().saturating_sub(before));
+        // S-97 C97: the frame's budget with the extras its units were granted.
+        #[cfg(feature = "experiments")]
+        let budget = if self.s97.is_some() {
+            let b = budget + (water0 - self.s97_water.0);
+            self.s97_water.0 = 0;
+            b
+        } else {
+            budget
+        };
+        // D-0502 C96: the frame's own main-data bits, for the after-silence test of the next.
+        #[cfg(feature = "experiments")]
+        {
+            self.s96_prev_used = Some((
+                u32::try_from(main.bit_len().saturating_sub(before)).unwrap_or(u32::MAX),
+                8 * f.slots,
+            ));
+        }
         budget
+    }
+
+    /// S-99 C101 (design 14 §2.4.16): an all-NORMAL frame with a SHORT or START block among
+    /// the next `k` queued granules whose type is decided gives up `u/64` of its slots, never
+    /// below the overflow floor `8·(q + S − Q_max)` — the reservoir rises before the attack
+    /// for the SHORT draw rule to take. Inputs: block types, `q`, `S`, `Q_max` (no PE).
+    #[cfg(feature = "experiments")]
+    fn look_save(&mut self, st: &Staged, f: &FrameInput, budget: u32) -> u32 {
+        let Some((k, u)) = self.am_look else {
+            return budget;
+        };
+        let ngr = usize::from(self.cfg.header.granules());
+        if f.last || st.bt[..ngr].iter().any(|&b| b != BlockType::Normal) {
+            return budget;
+        }
+        let ahead = self
+            .queue
+            .iter()
+            .take(usize::from(k))
+            .any(|q| matches!(q.block, Some(BlockType::Short | BlockType::Start)));
+        if !ahead {
+            return budget;
+        }
+        let floor = 8 * (f.q + f.slots).saturating_sub(f.max_begin);
+        let save = 8 * (f.slots * u32::from(u) / 64);
+        let b = budget.saturating_sub(save).max(floor).min(budget);
+        if b < budget {
+            self.am_look_stats.0 += 1;
+            self.am_look_stats.1 += u64::from((budget - b) / 8);
+        }
+        b
     }
 
     /// VBR frame of the default (`Gain`) path (design 17 §10.5 `vbr_frame`, task E-11a):
@@ -3666,11 +5067,329 @@ impl FrameEncoder {
     /// Mask `m` times the VBR scale (unchanged for CBR); with C45 (17 §10.13, S-60) a SHORT
     /// or STOP granule (`bt`) takes `2^{−ΔL/1024}` more; with the S-62 separation a dense long
     /// unit of channel `ch` keeps the scale of `L_V`.
+    /// S-79 (14 §2.4, C70) / S-80 (14 §3.2.4, C71): whether the sfb 21 noise target (task
+    /// E-89) or the near-threshold rescue (task E-90) is on — both builds.
+    fn hf21_on(&self) -> bool {
+        self.hf21.is_some() || self.rescue.is_some()
+    }
+
+    /// The VBR scale and the C70/C71 targets on a granule's mask — the scale first (17 §10.5,
+    /// 14 §2.4), or with the S-82 `scaled` guard (14 §2.4.2) the targets first.
+    fn vbr_hf21_masked(
+        &mut self,
+        an: &Analysed,
+        m: [f32; MAX_BANDS],
+        bt: BlockType,
+        ch: usize,
+    ) -> [f32; MAX_BANDS] {
+        if self.hf21_guard.is_some_and(|g| g.scaled) {
+            let m = self.hf21_masked(an, m, bt, ch);
+            return self.vbr_masked(m, bt, ch);
+        }
+        let m = self.vbr_masked(m, bt, ch);
+        let m = self.hf21_masked(an, m, bt, ch);
+        let m = self.low_margin(an, m);
+        let m = self.quiet_floor(an, m);
+        self.low_snr(an, m)
+    }
+
+    /// S-106 C108 (14 §2.4.23): the granule's S lines `s` reach the weaker of L and R within
+    /// `tau` dB of its energy — `E_S/2 ≥ 10^{−tau/10}·E_W` with `E_W = (E_M + E_S − 2|C|)/2`,
+    /// `C = Σ m·s` (the encoder's `(l ± r)/√2`). Lines of the one granule only.
+    #[cfg(feature = "experiments")]
+    fn c108_exposed(mid: &[f32; 576], side: &[f32; 576], tau: u8) -> bool {
+        let (mut em, mut es, mut cross) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in mid.iter().zip(side.iter()) {
+            let (x, y) = (f64::from(x), f64::from(y));
+            em += x * x;
+            es += y * y;
+            cross += x * y;
+        }
+        // 2·E_W; the S signal reaches each channel as E_S/2.
+        let weak2 = em + es - 2.0 * cross.abs();
+        es > 0.0 && es >= weak2 * f64::from(crate::vbr::scale_of(-i32::from(tau) * 340))
+    }
+
+    /// The block types whose M/S granules take C98's S → M move: NORMAL, and with S-121 C119
+    /// (14 §2.4.25, experiments) SHORT too.
+    #[cfg_attr(not(feature = "experiments"), allow(clippy::unused_self))]
+    pub(crate) fn c98_block(&self, bt: BlockType) -> bool {
+        #[cfg(feature = "experiments")]
+        if bt == BlockType::Short && self.s121_cap.is_some() {
+            return true;
+        }
+        bt == BlockType::Normal
+    }
+
+    /// C110's per-granule cap on C98's move; a SHORT granule (S-121) takes its own.
+    pub(crate) fn c98_cap(&self, bt: BlockType) -> Option<u16> {
+        #[cfg(feature = "experiments")]
+        if bt == BlockType::Short {
+            return self.s121_cap;
+        }
+        let _ = bt;
+        self.s107_cap
+    }
+
+    /// S-97 C98 (14 §2.4.14): the bits the long S unit `(gr, 1)` of an M/S frame needs to
+    /// sit `delta` gain steps (1.5 dB each) under its own mask (`rate` at `gg0 − delta`) — the
+    /// unit's signal and mask only. Task E-96: both builds (CBR 320's default).
+    #[allow(clippy::too_many_arguments)]
+    fn s_need(
+        &mut self,
+        x: &[f32; 576],
+        bt: BlockType,
+        ratio: Option<(&[f32; 22], &[[f32; 13]; 3])>,
+        mask: &[f32; MAX_BANDS],
+        delta: u8,
+        an: Option<Analysed>,
+        gr: usize,
+    ) -> (u32, u8) {
+        // S-105 ① (14 §2.4.22): the plan's analysis of the S unit when it has one (the
+        // energies and lines do not depend on the model ratio), and the preparation is kept
+        // for the S unit's own fit — the same values, made once.
+        let an = an.unwrap_or_else(|| self.band_mask(x, x, bt, ratio).0);
+        let m = self.vbr_hf21_masked(&an, *mask, bt, 1);
+        let p = Self::prepare_masked(an, m, self.init_cost(), self.cap_bt(bt));
+        let empty = p.init.zero[..p.lay.bands()].iter().all(|&z| z);
+        let gg0 = if empty { 0 } else { p.init.gg0 };
+        let need = if empty {
+            0
+        } else {
+            let gg =
+                (i32::from(p.init.gg0) - i32::from(delta)).max(rate::over_floor(&p.an, &p.sfc));
+            rate::rate_at(&p.an, &p.sfc, gg.min(255), self.cfg.sfb_row).unwrap_or(u32::MAX)
+        };
+        if self.s105_reuse {
+            self.s98_prep = Some((gr, p));
+        }
+        (need, gg0)
+    }
+
+    /// S-96 C95 (14 §2.4.13): the bottom long bands `0..=k` keep their noise `s` dB under
+    /// their own energy — `M_b ← min(M_b, 10^{−s/10}·E_b)` (the sfb 21 target of C70 at the
+    /// other end). Signal energy only (no PE). Unchanged without the knob and for SHORT units.
+    #[cfg_attr(not(feature = "experiments"), allow(clippy::unused_self))]
+    fn low_snr(&mut self, an: &Analysed, m: [f32; MAX_BANDS]) -> [f32; MAX_BANDS] {
+        #[cfg(feature = "experiments")]
+        if let Some((snr, k)) = self.s96_low {
+            if an.lay.is_short() {
+                return m;
+            }
+            let f = crate::vbr::scale_of(-i32::from(snr) * 340);
+            // S-96 round 2: with the gate `g` only a band at least `g` dB under the unit's
+            // loudest band (an almost empty bottom) takes the floor.
+            let top = an.energy[..an.lay.bands()]
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+            let gate = if self.s96_low_gate > 0 {
+                top * crate::vbr::scale_of(-i32::from(self.s96_low_gate) * 340)
+            } else {
+                f32::INFINITY
+            };
+            let mut out = m;
+            let n = (usize::from(k) + 1).min(an.lay.bands());
+            for (v, &e) in out.iter_mut().zip(an.energy.iter()).take(n) {
+                if e > gate {
+                    continue;
+                }
+                let t = f * e;
+                if t < *v {
+                    *v = t;
+                    self.s96_low_hits += 1;
+                }
+            }
+            return out;
+        }
+        let _ = an;
+        m
+    }
+
+    /// S-96 C93 (14 §2.4.13): a quiet, sparse long unit of a VBR stream takes its mask
+    /// `2^{−h/1024}` lower — the unit's level `10·log₁₀(ΣE_b)` below `level` dB and at most
+    /// `bands` bands within 30 dB of its loudest one. Signal level and band count only (no PE,
+    /// no mask ratio). Unchanged without the knob, for CBR/ABR and for SHORT units.
+    #[cfg_attr(not(feature = "experiments"), allow(clippy::unused_self))]
+    fn quiet_floor(&mut self, an: &Analysed, m: [f32; MAX_BANDS]) -> [f32; MAX_BANDS] {
+        #[cfg(feature = "experiments")]
+        if let (Some((level, bands, h)), Some(_)) = (self.s96_quiet, self.vbr_scale) {
+            if an.lay.is_short() {
+                return m;
+            }
+            self.s96_stats.2 += 1;
+            if quiet_sparse(&an.energy[..an.lay.bands()], level, bands) {
+                self.s96_stats.1 += 1;
+                let f = crate::vbr::scale_of(-i32::from(h));
+                return m.map(|v| v * f);
+            }
+            return m;
+        }
+        let _ = an;
+        m
+    }
+
+    /// S-94 C88: whether the unit being coded takes the low-band margin (never without it).
+    #[cfg_attr(not(feature = "experiments"), allow(clippy::unused_self))]
+    fn s94_now(&self) -> bool {
+        #[cfg(feature = "experiments")]
+        {
+            self.s94_state.0
+        }
+        #[cfg(not(feature = "experiments"))]
+        {
+            false
+        }
+    }
+
+    /// S-94 C88 (14 §2.4.11): the candidate unit's mask `x/2` dB lower in the long bands that
+    /// end at or below 2 kHz and `x/4` dB lower in those that end at or below 18 kHz.
+    #[cfg_attr(not(feature = "experiments"), allow(clippy::unused_self))]
+    #[allow(clippy::cast_precision_loss)] // line index ≤ 576, sample rate ≤ 48 000
+    fn low_margin(&self, an: &Analysed, m: [f32; MAX_BANDS]) -> [f32; MAX_BANDS] {
+        #[cfg(feature = "experiments")]
+        if let (true, Some((x, _))) = (self.s94_state.0, self.s94.0) {
+            if an.lay.is_short() {
+                return m;
+            }
+            // 10^{-d/10} for d in quarter dB: q steps of 10^{-0.025}.
+            let down = |q: u32| (0..q).fold(1.0f32, |a, _| a * 0.944_060_9);
+            let (lo, mid) = (down(2 * u32::from(x)), down(u32::from(x)));
+            let hz = self.cfg.header.sample_rate_hz() as f32 / 1152.0;
+            let mut out = m;
+            for (b, v) in out.iter_mut().enumerate().take(an.lay.bands()) {
+                let top = an.lay.band(b).end as f32 * hz;
+                if top <= 2_000.0 {
+                    *v *= lo;
+                } else if top <= 18_000.0 {
+                    *v *= mid;
+                }
+            }
+            return out;
+        }
+        let _ = an;
+        m
+    }
+
+    /// S-82 (14 §2.4.2): whether the C70 pull may run on this granule of channel `ch` (block
+    /// type `bt`) under the guards; a SHORT granule (re)starts the slot's hold. Counts skips
+    /// (`experiments`). Task E-92: both builds.
+    fn hf21_pull_ok(&mut self, ch: usize, bt: BlockType) -> bool {
+        // S-87 C78: inside the attack window (set by `hf21_masked` for this granule) no pull.
+        #[cfg(feature = "experiments")]
+        let gate = self.hf21_att.is_some() || self.s92_state.1;
+        #[cfg(not(feature = "experiments"))]
+        let gate = self.hf21_att.is_some();
+        if gate && self.hf21_att_slot.1[ch & 1] {
+            #[cfg(feature = "experiments")]
+            {
+                self.hf21_att_skips += 1;
+            }
+            if bt == BlockType::Short {
+                if let Some(g) = self.hf21_guard {
+                    self.hf21_slot.0[ch & 1] = g.hold;
+                }
+            } else if self.hf21_guard.is_some() {
+                let k = ch & 1;
+                self.hf21_slot.0[k] = self.hf21_slot.0[k].saturating_sub(1);
+            }
+            return false;
+        }
+        let Some(g) = self.hf21_guard else {
+            return true;
+        };
+        let k = ch & 1;
+        if bt == BlockType::Short {
+            self.hf21_slot.0[k] = g.hold;
+            return true;
+        }
+        let held = g.hold > 0 && (bt != BlockType::Normal || self.hf21_slot.0[k] > 0);
+        self.hf21_slot.0[k] = self.hf21_slot.0[k].saturating_sub(1);
+        let skip = if held {
+            0
+        } else if self.hf21_now.0 {
+            1
+        } else if g.afford.is_some_and(|a| self.hf21_slot.1[k] > i32::from(a)) {
+            2
+        } else if g.lam0_off && self.leq.is_some() {
+            3
+        } else {
+            return true;
+        };
+        #[cfg(feature = "experiments")]
+        {
+            self.hf21_skips[skip] += 1;
+        }
+        #[cfg(not(feature = "experiments"))]
+        let _ = skip;
+        false
+    }
+
+    /// S-79 (14 §2.4, C70) / S-80 (14 §3.2.4, C71): the mask with the sfb 21 noise target and
+    /// the near-threshold rescue (unchanged when both are off).
+    #[allow(clippy::needless_pass_by_ref_mut)]
+    fn hf21_masked(
+        &mut self,
+        an: &Analysed,
+        m: [f32; MAX_BANDS],
+        bt: BlockType,
+        ch: usize,
+    ) -> [f32; MAX_BANDS] {
+        let mut m = m;
+        // S-87 (14 §2.4.5, C78): the attack window of this granule — its own block type and the
+        // slot's last SHORT only (no look-ahead, no PE).
+        self.hf21_att_slot.1[ch & 1] = false;
+        if let Some(k) = self.hf21_att.filter(|_| self.hf21.is_some()) {
+            let s = &mut self.hf21_att_slot.0[ch & 1];
+            let inside = bt != BlockType::Normal || *s > 0;
+            *s = if bt == BlockType::Short {
+                k
+            } else {
+                s.saturating_sub(1)
+            };
+            self.hf21_att_slot.1[ch & 1] = inside;
+        }
+        // S-92 C85: an unsafe granule takes no C70 target or pull, like the C78 window.
+        #[cfg(feature = "experiments")]
+        if self.s92_state.1 {
+            self.hf21_att_slot.1[ch & 1] = true;
+        }
+        // S-82 `near`: sfb 21 far under its own mask keeps the plain mask (and no pull). Task
+        // E-92: both builds.
+        let far = match self.hf21_guard.and_then(|g| g.near) {
+            Some(k) if !an.lay.is_short() && an.lay.bands() > 21 => an.energy[21] < k * m[21],
+            _ => false,
+        };
+        self.hf21_now = (far, 0);
+        if let Some(h) = self.hf21 {
+            if !self.hf21_now.0 && !self.hf21_att_slot.1[ch & 1] {
+                h.apply(an.lay.is_short(), &an.energy, &mut m);
+            }
+        }
+        if let Some(r) = self.rescue {
+            if !an.lay.is_short() {
+                let hit = r.apply(&an.energy, &mut m, self.rescue_prev[ch & 1]);
+                #[cfg(feature = "experiments")]
+                {
+                    self.rescue_hits += u64::from(hit.count_ones());
+                }
+                self.hf21_now.1 = hit;
+            }
+        }
+        m
+    }
+
     fn vbr_masked(&self, m: [f32; MAX_BANDS], bt: BlockType, ch: usize) -> [f32; MAX_BANDS] {
         let dl = if matches!(bt, BlockType::Short | BlockType::Stop) {
             self.cfg.vbr_short_dl
         } else {
             0
+        };
+        // S-99 C102 (14 §2.4.16): the SHORT granules' own `ΔL` on top (task E-95: both builds).
+        let dl = if bt == BlockType::Short {
+            dl + self.am_dl
+        } else {
+            dl
         };
         let m = match self.cfg.vbr_ref_dense {
             Some(g) if g.sep && bt != BlockType::Short => {
@@ -3823,6 +5542,36 @@ impl FrameEncoder {
         };
         #[cfg(not(feature = "experiments"))]
         let q_draw = f.q;
+        #[cfg(feature = "experiments")]
+        let s = if self.s96_onset.is_some() || self.s96_silence > 0 {
+            let w = self.s96_weights(st, ngr, rule, start);
+            crate::shortdraw::step_weighted(
+                rule,
+                &w[..ngr],
+                &mut self.sdr.0,
+                &st.bt[..ngr],
+                f.q,
+                q_draw,
+                f.slots,
+                f.max_begin,
+                outer_bits,
+                f.last,
+            )
+        } else {
+            crate::shortdraw::step_draw_q(
+                rule,
+                start,
+                &mut self.sdr.0,
+                &st.bt[..ngr],
+                f.q,
+                q_draw,
+                f.slots,
+                f.max_begin,
+                outer_bits,
+                f.last,
+            )
+        };
+        #[cfg(not(feature = "experiments"))]
         let s = crate::shortdraw::step_draw_q(
             rule,
             start,
@@ -3853,6 +5602,341 @@ impl FrameEncoder {
         #[cfg(test)]
         self.sdr_log.push(s);
         s.budget
+    }
+
+    /// S-96 C92 / D-0502 C96 (14 §2.4.13): the 10 §4.8 class weight of each granule of the
+    /// staged frame — run head / tail SHORT, after-silence NORMAL/START, the rule's STOP and
+    /// START weights. Updates the run and silence state.
+    #[cfg(feature = "experiments")]
+    fn s96_weights(
+        &mut self,
+        st: &Staged,
+        ngr: usize,
+        rule: crate::ShortDrawRule,
+        start: u8,
+    ) -> [u32; 2] {
+        // S-96 C92 (14 §2.4.13): a SHORT granule opening a run weighs `head`, one
+        // continuing it `tail`; STOP/START keep the rule's weights. D-0502 C96: a frame
+        // after a near-silent one (its coded main data at most S/8 of its slots — no PE) gives its NORMAL/START granules the weight `silence`.
+        let (head, tail) = self.s96_onset.unwrap_or((8, 8));
+        // The last frame's coded bits (not the reservoir's change: a full reservoir
+        // overflows in silence and would read as a fully used frame).
+        let after_silence = self
+            .s96_prev_used
+            .is_some_and(|(used, cap)| 8 * used <= cap);
+        let mut prev = self.s96_prev_short;
+        let mut w = [0u32; 2];
+        for (g, &b) in st.bt[..ngr].iter().enumerate() {
+            // C96 (D-0502): with `late`, only a run head whose last window holds ≥ 7/8 of
+            // the granule's energy (the attack at its very end — the granule is mostly
+            // what comes before it) takes `head`; another head weighs 8.
+            let late_ok = !self.s96_late || {
+                let mut e = [0.0f32; 3];
+                for ch in 0..self.cfg.channels {
+                    for (win, ew) in e.iter_mut().enumerate() {
+                        for sb in 0..32 {
+                            for j in 0..6 {
+                                let v = st.xr[g][ch][18 * sb + 6 * win + j];
+                                *ew += v * v;
+                            }
+                        }
+                    }
+                }
+                let sum = e[0] + e[1] + e[2];
+                sum > 0.0 && 8.0 * e[2] >= 7.0 * sum
+            };
+            w[g] = match b {
+                BlockType::Short if prev => u32::from(tail),
+                BlockType::Short if late_ok => u32::from(head),
+                BlockType::Short => 8,
+                BlockType::Stop => u32::from(rule.stop),
+                BlockType::Start => u32::from(start),
+                BlockType::Normal => 0,
+            };
+            if after_silence && matches!(b, BlockType::Normal | BlockType::Start) {
+                w[g] = w[g].max(u32::from(self.s96_silence));
+                self.s96_silence_hits += 1;
+            }
+            prev = b == BlockType::Short;
+        }
+        self.s96_prev_short = prev;
+        if st.bt[..ngr].contains(&BlockType::Short) {
+            self.s96_stats.0 += 1;
+        }
+        w
+    }
+
+    /// S-92 C85 (14 §2.4.9): which granules of the frame about to be staged are unsafe — the
+    /// frame's own block types (queued), the after-SHORT window and the last coded margins.
+    #[cfg(feature = "experiments")]
+    fn s92_stage(&mut self, ngr: usize, nch: usize) {
+        if let Some((tau, k, _)) = self.s92 {
+            let bts: [BlockType; 2] = core::array::from_fn(|g| {
+                self.queue
+                    .get(g)
+                    .and_then(|q| q.block)
+                    .unwrap_or(BlockType::Normal)
+            });
+            let attack = bts[..ngr].iter().any(|&b| b != BlockType::Normal);
+            let m = self.s92_state.2[..nch]
+                .iter()
+                .copied()
+                .min()
+                .unwrap_or(i32::MAX);
+            for (g, &b) in bts.iter().enumerate().take(ngr) {
+                let after = self.s92_state.3 > 0;
+                self.s92_state.3 = if b == BlockType::Short {
+                    k
+                } else {
+                    self.s92_state.3.saturating_sub(1)
+                };
+                self.s92_state.0[g] = attack || after || m < i32::from(tau);
+                self.s92_stats.0 += u64::from(self.s92_state.0[g]);
+                self.s92_stats.1 += 1;
+            }
+        }
+    }
+
+    /// S-92 C85: whether granule `gr` of the staged frame is unsafe (never without the gate).
+    #[cfg_attr(not(feature = "experiments"), allow(clippy::unused_self))]
+    fn s92_unsafe(&self, gr: usize) -> bool {
+        #[cfg(feature = "experiments")]
+        {
+            self.s92.is_some() && self.s92_state.0[gr]
+        }
+        #[cfg(not(feature = "experiments"))]
+        {
+            let _ = gr;
+            false
+        }
+    }
+
+    /// S-93 C87 (14 §2.4.10): the frame's units' counts `R_u(gg0_u − δ*)` at the largest
+    /// common margin `δ*` (gain steps, −40…160) whose total fits `budget` — each unit
+    /// prepared as its gain search will be (its own or the M/S mask), `gg0_u` its closed-form
+    /// mask target (not below the overflow floor). An uncodable count is taken as the part
+    /// 2 + 3 limit; each count is at least 1. Units are in `gr·nch + ch` order.
+    #[cfg(feature = "experiments")]
+    fn equal_margin(
+        &mut self,
+        xr: &[[[f32; 576]; 2]; 2],
+        bt: [BlockType; 2],
+        masks: Option<&[[[f32; MAX_BANDS]; 2]; 2]>,
+        st: &Staged,
+        budget: u32,
+    ) -> [u64; 4] {
+        let use_ratio = self.psy.is_some();
+        let ratio =
+            |gr: usize, ch: usize| use_ratio.then_some((&st.ratio_l[gr][ch], &st.ratio_s[gr][ch]));
+        let row = self.cfg.sfb_row;
+        let nch = self.cfg.channels;
+        let ngr = usize::from(self.cfg.header.granules());
+        let mut units: Vec<(Prepared, i32)> = Vec::with_capacity(4);
+        for gr in 0..ngr {
+            for ch in 0..nch {
+                let x = &xr[gr][ch];
+                let xh = if bt[gr] == BlockType::Short {
+                    reorder_short(x, row)
+                } else {
+                    *x
+                };
+                let p = match masks {
+                    None => self.prepare(&xh, x, bt[gr], ratio(gr, ch)),
+                    Some(m) => Self::prepare_masked(
+                        self.band_mask(&xh, x, bt[gr], ratio(gr, ch)).0,
+                        m[gr][ch],
+                        self.init_cost(),
+                        self.cap_bt(bt[gr]),
+                    ),
+                };
+                let g0 = i32::from(p.init.gg0).max(rate::over_floor(&p.an, &p.sfc));
+                units.push((p, g0));
+            }
+        }
+        let calls = core::cell::Cell::new(0u64);
+        let count = |d: i32| -> [u64; 4] {
+            calls.set(calls.get() + 1);
+            let mut r = [0u64; 4];
+            for (u, (p, g0)) in units.iter().enumerate() {
+                let gg = (g0 - d).clamp(rate::over_floor(&p.an, &p.sfc), 255);
+                r[u] =
+                    u64::from(rate::rate_at(&p.an, &p.sfc, gg, row).unwrap_or(MAX_PART23)).max(1);
+            }
+            r
+        };
+        // The floor form: each unit gets at least the count at margin `f` when the frame's
+        // other units can give it from their equal shares (what they need for `f` kept).
+        if let Some(f) = self.fid.1.filter(|&f| f > 0) {
+            let n = (ngr * nch) as u64;
+            let e = u64::from(budget) / n;
+            let need = count(i32::from(f));
+            let def: u64 = need[..ngr * nch].iter().map(|&x| x.saturating_sub(e)).sum();
+            let sur: u64 = need[..ngr * nch].iter().map(|&x| e.saturating_sub(x)).sum();
+            let moved = def.min(sur);
+            let mut r = [0u64; 4];
+            for u in 0..ngr * nch {
+                r[u] = if need[u] > e {
+                    e + (need[u] - e) * moved / def.max(1)
+                } else {
+                    e - (e - need[u]) * moved / sur.max(1)
+                }
+                .max(1);
+            }
+            self.fid_stats.0 += 1;
+            self.fid_stats.1 += i64::try_from(moved).unwrap_or(i64::MAX);
+            return r;
+        }
+        let fits = |r: &[u64; 4]| r.iter().sum::<u64>() <= u64::from(budget);
+        let (mut lo, mut hi) = (-40i32, 160i32);
+        // S-95 C91 (14 §2.4.12): the warm start — a bracket around the last frame's δ*,
+        // widened by doubling until it holds the answer (same result as the full search).
+        if let (true, Some(p)) = (self.s95.2, self.s95_last) {
+            let mut w = 4;
+            let (mut a, mut b) = ((p - w).max(-40), (p + w).min(160));
+            while a > -40 && !fits(&count(a)) {
+                b = a - 1;
+                w *= 2;
+                a = (p - w).max(-40);
+            }
+            while b < 160 && fits(&count(b + 1)) {
+                a = b + 1;
+                w *= 2;
+                b = (p + w).min(160);
+            }
+            lo = a;
+            hi = b;
+        } else if !fits(&count(lo)) {
+            hi = lo;
+        }
+        while hi > lo {
+            let mid = (lo + hi + 1) / 2;
+            if fits(&count(mid)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        self.fid_stats.0 += 1;
+        self.fid_stats.1 += i64::from(lo);
+        self.s95_last = Some(lo);
+        let r = count(lo);
+        self.s95_stats.1 += calls.get();
+        r
+    }
+
+    /// S-118 X2 (10 §4.10): each unit's count `N_u = R_u(gg0_u)` at its own closed-form mask
+    /// target (not below the overflow floor) — prepared as its gain search will be, once,
+    /// no search and no PE; an uncodable count is the part 2 + 3 limit, each at least 1.
+    /// Units in `gr·nch + ch` order.
+    #[cfg(feature = "experiments")]
+    fn need_counts(
+        &mut self,
+        xr: &[[[f32; 576]; 2]; 2],
+        bt: [BlockType; 2],
+        masks: Option<&[[[f32; MAX_BANDS]; 2]; 2]>,
+        st: &Staged,
+    ) -> [u64; 4] {
+        let use_ratio = self.psy.is_some();
+        let row = self.cfg.sfb_row;
+        let nch = self.cfg.channels;
+        let ngr = usize::from(self.cfg.header.granules());
+        let mut r = [0u64; 4];
+        for gr in 0..ngr {
+            for ch in 0..nch {
+                let ratio = use_ratio.then_some((&st.ratio_l[gr][ch], &st.ratio_s[gr][ch]));
+                let x = &xr[gr][ch];
+                let xh = if bt[gr] == BlockType::Short {
+                    reorder_short(x, row)
+                } else {
+                    *x
+                };
+                if self.s118_smr {
+                    let (an, m) = self.band_mask(&xh, x, bt[gr], ratio);
+                    let mut sum = 0.0f32;
+                    for (&e, &mb) in an.energy.iter().zip(&m).take(an.lay.bands()) {
+                        if e > 0.0 && mb > 0.0 && e > mb {
+                            sum += 3.010_3 * crate::blocks::log2(e / mb); // 10·log10 = 10·log10(2)·log2
+                        }
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // ≥ 0
+                    {
+                        r[gr * nch + ch] = ((sum * 10.0) as u64).max(1);
+                    }
+                    continue;
+                }
+                let p = match masks {
+                    None => self.prepare(&xh, x, bt[gr], ratio),
+                    Some(m) => Self::prepare_masked(
+                        self.band_mask(&xh, x, bt[gr], ratio).0,
+                        m[gr][ch],
+                        self.init_cost(),
+                        self.cap_bt(bt[gr]),
+                    ),
+                };
+                let g0 = i32::from(p.init.gg0)
+                    .max(rate::over_floor(&p.an, &p.sfc))
+                    .clamp(0, 255);
+                r[gr * nch + ch] =
+                    u64::from(rate::rate_at(&p.an, &p.sfc, g0, row).unwrap_or(MAX_PART23)).max(1);
+            }
+        }
+        r
+    }
+
+    /// S-91 C84 (13 §14.3): `B'_f = clamp(B_f + ⌊κ/8 · (D_f/D̄ − 1) · 8·slots⌋, lo, hi)` with
+    /// `D_f` the frame's demand — Σ over its L/R units of the Huffman bits at the unit's own
+    /// `gg0` (the coder's count, once; no PE, no λ, no channel split) — and `D̄` the running
+    /// mean (`D̄ ← D̄ + (D_f − D̄)/16`, the first frame's `D_f` to start). `lo` keeps the
+    /// reservoir from overflowing (`8·slots − 8·(Q_max − q)`), `hi` keeps a fifth of `Q_max`
+    /// in it (`8·(q + slots) − 8·⌊Q_max/5⌋`), and neither undoes the 10 §4.4 draw.
+    #[cfg(feature = "experiments")]
+    #[allow(
+        clippy::many_single_char_names, // D_f, κ, r as in 13 §14.3
+
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )]
+    fn hull_draw(&mut self, st: &Staged, f: &FrameInput, budget: u32, k: u8) -> u32 {
+        let row = self.cfg.sfb_row;
+        let use_ratio = self.psy.is_some();
+        let mut d = 0u64;
+        for gr in 0..usize::from(self.cfg.header.granules()) {
+            for ch in 0..self.cfg.channels {
+                let x = &st.xr[gr][ch];
+                let xh = if st.bt[gr] == BlockType::Short {
+                    reorder_short(x, row)
+                } else {
+                    *x
+                };
+                let ratio = use_ratio.then_some((&st.ratio_l[gr][ch], &st.ratio_s[gr][ch]));
+                let p = self.prepare(&xh, x, st.bt[gr], ratio);
+                let gg = i32::from(p.init.gg0).max(rate::over_floor(&p.an, &p.sfc));
+                d += u64::from(rate::rate_at(&p.an, &p.sfc, gg.min(255), row).unwrap_or(0));
+            }
+        }
+        let df = d as f64;
+        if self.s91_dbar <= 0.0 {
+            self.s91_dbar = df;
+        }
+        let r = if self.s91_dbar > 0.0 {
+            df / self.s91_dbar
+        } else {
+            1.0
+        };
+        self.s91_dbar += (df - self.s91_dbar) / 16.0;
+        let mean = 8.0 * f64::from(f.slots);
+        let delta = (f64::from(k) / 8.0 * (r - 1.0) * mean) as i64;
+        let lo = i64::from(8 * f.slots) - 8 * i64::from(f.max_begin.saturating_sub(f.q));
+        let hi = i64::from(8 * (f.q + f.slots)) - 8 * i64::from(f.max_begin / 5);
+        let b = i64::from(budget);
+        let nb = (b + delta).clamp(lo.min(b), hi.max(b)).max(0);
+        if nb > b {
+            self.s91_stats.1 += 1;
+        } else if nb < b {
+            self.s91_stats.2 += 1;
+        }
+        (nb as u32).min(8 * (f.q + f.slots))
     }
 
     /// 10 §4.7 `start_reservoir` (E-05k): the frame's `B_f` from the outer layer's
@@ -3932,6 +6016,136 @@ impl FrameEncoder {
     /// need the budget, 12 §3.3). A start step over 8206 counts at the 8206 floor. 0 where no
     /// `Iso` quantiser runs (LSF: `validate` refuses [`Outer::FastV1`]).
     #[allow(clippy::needless_range_loop)] // gr, ch index several arrays
+    /// S-108 C111: the frame's allowance for its units' need draw, or — an all-long frame
+    /// starting below the refill level — its repayment taken off the budget. Task E-97: both
+    /// builds (CBR 320's default C112); the C111 need count, the census and the counters stay
+    /// experiments.
+    fn s108_frame(&mut self, st: &Staged, f: &FrameInput, budget: u32) -> u32 {
+        let Some(n) = self.s108 else {
+            return budget;
+        };
+        let ngr = usize::from(self.cfg.header.granules());
+        let long = st.bt[..ngr].iter().all(|&b| b == BlockType::Normal);
+        let room = (8 * (f.q + f.slots)).saturating_sub(budget);
+        self.s108_allow = n.cap.min(8 * f.q.saturating_sub(n.keep)).min(room);
+        #[cfg(feature = "experiments")]
+        {
+            self.s108_frame_extra = 0;
+        }
+        if !(long && f.q < n.refill) {
+            // C112: the frame's granules draw their table bits at once (no need count).
+            if let Some(tab) = n.rise {
+                let want: u32 = st.rise[..ngr].iter().map(|&r| tab.of(r)).sum();
+                let e = want.min(self.s108_allow);
+                #[cfg(feature = "experiments")]
+                if self.s108_census.is_some() {
+                    let floor_cap = 8 * f.q.saturating_sub(n.keep);
+                    let hit = u32::from(want > e && e == floor_cap);
+                    self.s128_draws.push([want, e, 0, f.q, hit]);
+                }
+                self.s108_allow = 0;
+                #[cfg(feature = "experiments")]
+                if e > 0 {
+                    self.s108_stats[0] += 1;
+                    self.s108_stats[1] += u64::from(e);
+                }
+                return budget + e;
+            }
+            return budget;
+        }
+        #[cfg(feature = "experiments")]
+        let repay_row = self.s108_census.is_some() && n.rise.is_some();
+        // Repay: no draw this frame, a constant part of the share back.
+        self.s108_allow = 0;
+        let floor = 8 * (f.q + f.slots).saturating_sub(f.max_begin);
+        let back = (8 * f.slots / u32::from(n.repay.max(1))).min(8 * (n.refill - f.q));
+        let b = budget.saturating_sub(back).max(floor).min(budget);
+        #[cfg(feature = "experiments")]
+        {
+            if b < budget {
+                self.s108_stats[2] += 1;
+                self.s108_stats[3] += u64::from(budget - b);
+            }
+            if repay_row {
+                self.s128_draws.push([0, 0, budget - b, f.q, 0]);
+            }
+        }
+        b
+    }
+
+    /// S-108: the census row of a frame about to be coded (`used` filled after).
+    #[cfg(feature = "experiments")]
+    fn s108_row(&self, st: &Staged, f: &FrameInput, budget: u32) -> [u32; 8] {
+        let need = self.s108_need(st);
+        let code = |b: BlockType| match b {
+            BlockType::Normal => 0u32,
+            BlockType::Start => 1,
+            BlockType::Short => 2,
+            BlockType::Stop => 3,
+        };
+        [
+            f.slots,
+            f.q,
+            budget,
+            need[0],
+            need[1],
+            code(st.bt[0]) | code(st.bt[1]) << 4,
+            u32::from(st.strong[0])
+                | u32::from(st.strong[1]) << 1
+                | rise_byte(st.rise[0]) << 8
+                | rise_byte(st.rise[1]) << 16,
+            0,
+        ]
+    }
+
+    /// S-108: after the frame — its budget with the drawn extras, and the census row.
+    #[cfg(feature = "experiments")]
+    fn s108_frame_end(&mut self, budget: u32, row: Option<[u32; 8]>, used: usize) -> u32 {
+        let e = core::mem::take(&mut self.s108_frame_extra);
+        self.s108_allow = 0;
+        if e > 0 {
+            self.s108_stats[0] += 1;
+            self.s108_stats[1] += u64::from(e);
+        }
+        if let (Some(mut r), Some(v)) = (row, self.s108_census.as_mut()) {
+            r[7] = u32::try_from(used).unwrap_or(u32::MAX);
+            v.push(r);
+        }
+        budget + e
+    }
+
+    /// S-108: the need of each granule of the staged frame — Σ channels of the rate at the
+    /// mask-level gain `gg0` (above the overflow floor), counted once (the `r0` of 13 §7 split
+    /// by granule; no quantiser condition).
+    #[cfg(feature = "experiments")]
+    fn s108_need(&self, st: &Staged) -> [u32; 2] {
+        let row = self.cfg.sfb_row;
+        let use_ratio = self.psy.is_some();
+        let mut out = [0u32; 2];
+        for (gr, o) in out
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(self.cfg.header.granules()))
+        {
+            for ch in 0..self.cfg.channels {
+                let x = &st.xr[gr][ch];
+                let xh = if st.bt[gr] == BlockType::Short {
+                    reorder_short(x, row)
+                } else {
+                    *x
+                };
+                let ratio = use_ratio.then_some((&st.ratio_l[gr][ch], &st.ratio_s[gr][ch]));
+                let p = self.prepare(&xh, x, st.bt[gr], ratio);
+                if p.init.zero[..p.lay.bands()].iter().all(|&z| z) {
+                    continue;
+                }
+                let gg = i32::from(p.init.gg0).max(rate::over_floor(&p.an, &p.sfc));
+                *o += rate::rate_at(&p.an, &p.sfc, gg.min(255), row).unwrap_or(0);
+            }
+        }
+        out
+    }
+
     fn r0_bits(&self, st: &Staged) -> u32 {
         if self.cfg.rate != Quantiser::Iso || self.cfg.header.version.is_lsf() {
             return 0;
@@ -3956,12 +6170,102 @@ impl FrameEncoder {
         sum
     }
 
+    /// S-125 kr (09 §6.15): whether S-123 ⓑ rests on this unit — only the granule's own
+    /// rise (its block decision's detector output) is read; nothing is carried between granules.
+    /// Task E-97: both builds (the count of rested units is an experiment).
+    fn s125_rests(&mut self) -> bool {
+        let rest = self
+            .s125_rest
+            .is_some_and(|r| self.s125_rise >= f32::from(r));
+        #[cfg(feature = "experiments")]
+        {
+            self.s125_rested += u64::from(rest);
+        }
+        rest
+    }
+
     /// Pop the oldest queued frame and run the hybrid filterbank and lowpass (the first
     /// half of [`FrameEncoder::code_frame`]).
     #[allow(clippy::needless_range_loop)] // gr, ch index several per-granule arrays
+    /// S-98 C99 (14 §2.4.15): advance the SHORT-run history by one staged granule and mark
+    /// it dense when it is SHORT and its run started fewer than `m` granules after the last
+    /// run ended. Block types only.
+    #[cfg(feature = "experiments")]
+    fn s99_step(&mut self, gr: usize, bt: BlockType) {
+        let (since, gap, mut dense) = self.s99_state;
+        let (since, gap) = if bt == BlockType::Short {
+            // `since` counts the granules after the last run; 0 = still inside a run.
+            if since > 0 {
+                (0, since)
+            } else {
+                (0, gap)
+            }
+        } else {
+            (since.saturating_add(1), gap)
+        };
+        dense[gr & 1] = bt == BlockType::Short && self.s99.is_some_and(|m| gap < u32::from(m));
+        if bt == BlockType::Short {
+            self.s99_stats.1 += 1;
+            if dense[gr & 1] {
+                self.s99_stats.0 += 1;
+            }
+        }
+        self.s99_state = (since, gap, dense);
+    }
+
+    /// S-119 E1 (09 §6.13.6): per frame, the type of the granule before it (already coded)
+    /// and the next granule's type if the block decider has already given it.
+    #[cfg(feature = "experiments")]
+    fn s119_stage(&mut self, before: BlockType) {
+        self.s119.1 = before;
+        self.s119.2 = self.queue.front().and_then(|q| q.block);
+    }
+
+    /// S-98 C100 (14 §2.4.15): which granules of the staged frame the C98 move must leave
+    /// alone — a frame with a non-NORMAL granule, or a granule `rise` dB over the one before
+    /// it or under the next one in the frame (its own MDCT energy, both channels).
+    #[cfg(feature = "experiments")]
+    fn s100_stage(
+        &mut self,
+        xr: &[[[f32; 576]; 2]; 2],
+        bt: [BlockType; 2],
+        ngr: usize,
+        nch: usize,
+    ) {
+        let Some(rise) = self.s100 else { return };
+        let e: [f32; 2] = core::array::from_fn(|gr| {
+            if gr < ngr {
+                xr[gr][..nch]
+                    .iter()
+                    .flat_map(|c| c.iter())
+                    .map(|v| v * v)
+                    .sum()
+            } else {
+                0.0
+            }
+        });
+        let k = crate::vbr::scale_of(i32::from(rise) * 340);
+        let any_block = bt[..ngr].iter().any(|&b| b != BlockType::Normal);
+        let mut prev = self.s100_prev_e;
+        for gr in 0..ngr {
+            let next_up = gr + 1 < ngr && e[gr + 1] > k * e[gr];
+            let up = e[gr] > k * prev;
+            self.s100_hold[gr] = any_block || up || next_up;
+            prev = e[gr];
+        }
+        self.s100_prev_e = prev;
+    }
+
+    #[allow(
+        clippy::too_many_lines // S-119 E1 bookkeeping (`experiments`) on top of the staging
+    )]
     fn stage(&mut self) -> Staged {
         let nch = self.cfg.channels;
         let ngr = usize::from(self.cfg.header.granules());
+        // S-119 E1: the type of the granule before this frame (already coded; the staging
+        // below moves `prev_block` on).
+        #[cfg(feature = "experiments")]
+        let e1_before = self.prev_block;
         let mut xr = [[[0.0f32; 576]; 2]; 2];
         let mut bt = [BlockType::Normal; 2];
         let mut ratio_l = [[[0.0f32; 22]; 2]; 2];
@@ -3969,14 +6273,20 @@ impl FrameEncoder {
         let mut ath_l = [[[f32::INFINITY; 22]; 2]; 2];
         #[cfg(feature = "experiments")]
         let mut strong = [false; 2];
+        let mut rise = [0.0f32; 2];
         let guard_seq = self.guard_seq();
+        // S-92 C85 (14 §2.4.9): which granules of this frame are unsafe.
+        #[cfg(feature = "experiments")]
+        self.s92_stage(ngr, nch);
         for gr in 0..ngr {
             // `ready()` guarantees the entries; a missing one codes as silence.
             let q = self.queue.pop_front().unwrap_or_else(Queued::silent);
             bt[gr] = q.block.unwrap_or(BlockType::Normal);
+            rise[gr] = q.rise_db;
             #[cfg(feature = "experiments")]
             {
                 strong[gr] = q.strong;
+                self.s99_step(gr, bt[gr]);
             }
             ratio_l[gr] = self.long_ratios(&q, bt[gr]);
             ratio_s[gr] = q.ratio_s;
@@ -4014,7 +6324,12 @@ impl FrameEncoder {
                 // quantisation. Zeroed bands then have no energy: the rate control gives
                 // them scalefactor 0, no bits and no distortion, and sfb 21's energy and
                 // mask come from its lines below `k_c` only.
-                lowpass(&mut xr[gr][ch], bt[gr], self.cfg.cut);
+                // S-87 (14 §2.4.6, C79): the block type's own cut (no look-ahead).
+                let cut = match self.att_cut {
+                    Some(c) if bt[gr] != BlockType::Normal || self.s92_unsafe(gr) => c,
+                    _ => self.cfg.cut,
+                };
+                lowpass(&mut xr[gr][ch], bt[gr], cut);
                 // 13 §7.1 (a3): the long ratios of this granule (06 §3 l, without
                 // `temporal_post`) floor the short ones of a SHORT granule.
                 if crate::EXPERIMENTS
@@ -4049,6 +6364,10 @@ impl FrameEncoder {
             #[cfg(test)]
             self.blocks.push(bt[gr]);
         }
+        #[cfg(feature = "experiments")]
+        self.s100_stage(&xr, bt, ngr, nch);
+        #[cfg(feature = "experiments")]
+        self.s119_stage(e1_before);
         Staged {
             xr,
             bt,
@@ -4057,6 +6376,7 @@ impl FrameEncoder {
             ath_l,
             #[cfg(feature = "experiments")]
             strong,
+            rise,
         }
     }
 
@@ -4208,10 +6528,44 @@ impl FrameEncoder {
         // 10 §4.8 (S-45) `target`: unit weight ∝ its share of the frame without the drawn
         // bits plus its granule's extra bits — `B_0/(ngr·nch) + e_gr/nch`, times `ngr·nch`
         // (+1 so no weight is 0); replaces (a1).
+        // S-118: the frame's draw per granule (read by X2 with `experiments`).
+        #[cfg(feature = "experiments")]
+        let drawn = self.sdr.1;
         if self.sdr.1 != [0; 2] {
             let e = core::mem::take(&mut self.sdr.1);
             let base = u64::from(budget_bits - e[0] - e[1]);
             wts = [0, 1].map(|gr| base + u64::from(e[gr]) * ngr as u64 + 1);
+            weighted = true;
+        }
+        // S-118 X2 (10 §4.10): the units' need counts; with X2 on, the granules' weights
+        // (the frame's budget with its draw) follow their need — `(8 − α)·mean + α·N_gr`,
+        // `N_gr = Σ_ch N_u` — in place of (a1)/`target`; the channel split inside a granule
+        // (09 §4, 12 §3.2.1 S2) is unchanged.
+        #[cfg(feature = "experiments")]
+        let s118_need: Option<[u64; 4]> =
+            (self.s118.is_some() || self.s118_floor.is_some() || self.s118_census.is_some())
+                .then(|| self.need_counts(&xr, bt, masks.as_ref(), st));
+        #[cfg(feature = "experiments")]
+        if let (Some(a), Some(n)) = (self.s118, s118_need) {
+            let g = [0, 1].map(|gr| n[gr * nch..(gr + 1) * nch].iter().sum::<u64>());
+            let r = x2_shares([g[0], g[1], 0, 0], a, ngr);
+            if self.s118_keep {
+                // the draw stays on its granule (10 §4.8 `target`); only the frame's own
+                // share follows the need.
+                let base = u64::from(budget_bits - drawn[0] - drawn[1]);
+                let sum = (r[0] + r[1]).max(1);
+                wts = [0, 1].map(|gr| {
+                    base * ngr as u64 * r[gr] / sum + u64::from(drawn[gr]) * ngr as u64 + 1
+                });
+            } else {
+                wts = [r[0], r[1]];
+            }
+            weighted = true;
+        }
+        // R-75: the granule extras' weights (nothing taken: unchanged).
+        #[cfg(feature = "experiments")]
+        if let Some(w) = crate::r75::weights(budget_bits) {
+            wts = w;
             weighted = true;
         }
         let weight = |gr: usize| wts[gr];
@@ -4237,6 +6591,45 @@ impl FrameEncoder {
             GainMsPlan::default()
         };
         gms.count(ngr, &mut self.gain_ms_stats);
+        // S-95 C89 (14 §2.4.12): W only in all-NORM frames.
+        #[cfg(feature = "experiments")]
+        let w_skip = self.s95.0 && bt[..ngr].iter().any(|&b| b != BlockType::Normal);
+        #[cfg(feature = "experiments")]
+        if w_skip && self.fid.1.is_some() {
+            self.s95_stats.0 += 1;
+        }
+        // S-93 C87 (14 §2.4.10): the worst-granule-first shares of the frame's units.
+        #[cfg(feature = "experiments")]
+        let fid_r: Option<[u64; 4]> = (self.fid.1.is_some() && !w_skip)
+            .then(|| self.equal_margin(&xr, bt, masks.as_ref(), st, budget_bits))
+            .map(|mut r| {
+                // S-94 (14 §2.4.11): no unit under `φ/8` of the frame's mean count.
+                if let Some(phi) = self.s94.1 {
+                    let n = (ngr * nch) as u64;
+                    let fl = r[..ngr * nch].iter().sum::<u64>() / n * u64::from(phi) / 8;
+                    for v in &mut r[..ngr * nch] {
+                        *v = (*v).max(fl);
+                    }
+                }
+                // S-95 C90 (14 §2.4.12): no unit above `ψ/8` of the frame's mean count.
+                if let Some(psi) = self.s95.1 {
+                    let n = (ngr * nch) as u64;
+                    let cap = r[..ngr * nch].iter().sum::<u64>() / n * u64::from(psi) / 8;
+                    for v in &mut r[..ngr * nch] {
+                        *v = (*v).min(cap.max(1));
+                    }
+                }
+                r
+            });
+        #[cfg(feature = "experiments")]
+        let mut s118_row = [0u32; 13];
+        #[cfg(feature = "experiments")]
+        if let Some(n) = s118_need {
+            #[allow(clippy::cast_possible_truncation)] // ≤ MAX_PART23
+            for u in 0..4 {
+                s118_row[1 + u] = n[u] as u32;
+            }
+        }
         #[cfg(feature = "experiments")]
         let mut s_target = 0u32;
         // E-06i diagnosis (tests only, off by default): this frame's index and the granules
@@ -4279,10 +6672,29 @@ impl FrameEncoder {
                 // the granule's S share (the M unit's base `b`) to M.
                 #[cfg(test)]
                 let e06i_equal = budget;
+                #[cfg(feature = "experiments")]
+                let s91_equal = budget;
                 let budget = if gms.w.is_some() {
                     let b = gms
                         .weighted_budget(remaining, gr, ch, [ngr, nch])
                         .unwrap_or(budget);
+                    // S-91 C83 (13 §14.2): granule-local — the granule's pot, split by S2.
+                    #[cfg(feature = "experiments")]
+                    #[allow(clippy::cast_possible_truncation)] // ≤ 2
+                    let b = match gms.w {
+                        Some(w) if self.s91.2 && !gms.cap[gr] => {
+                            let pot = rem_gr / (ngr - gr) as u32;
+                            let left_pot = pot.saturating_sub(rem_gr - remaining);
+                            let u = gr * nch;
+                            crate::stereo::audible_budget(
+                                left_pot,
+                                &w[u..u + nch],
+                                &gms.live[u..u + nch],
+                                ch,
+                            )
+                        }
+                        _ => b,
+                    };
                     #[cfg(all(test, feature = "experiments"))]
                     if let (Some(v), Some(w)) = (&mut self.split_log, gms.w) {
                         v.push(SplitRec {
@@ -4312,6 +6724,51 @@ impl FrameEncoder {
                 } else {
                     budget
                 };
+                // S-91 C83 (13 §14.2): the weighted split's share floor, `⌊φ/8 · equal⌋`.
+                #[cfg(feature = "experiments")]
+                let budget = match self.s91.0 {
+                    Some(phi) if gms.w.is_some() => {
+                        let fl = s91_equal / 8 * u32::from(phi);
+                        if budget < fl {
+                            self.s91_stats.0 += 1;
+                            fl
+                        } else {
+                            budget
+                        }
+                    }
+                    _ => budget,
+                };
+                // S-101 C105 (14 §2.4.18): the SHORT granule's second channel. (i) A weighted
+                // split gives each unit of a SHORT granule at least `⌊φ/8 · equal⌋`; (ii) the
+                // unweighted split gives M the granule's whole pot when the granule's S is silent
+                // (MDCT energy under 10⁻⁶ of M's) — S then needs no bits.
+                #[cfg(feature = "experiments")]
+                let budget = match self.s101_split {
+                    Some(phi) if ms_frame && bt[gr] == BlockType::Short => {
+                        if gms.w.is_some() {
+                            let fl = s91_equal / 8 * u32::from(phi);
+                            if budget < fl {
+                                self.s101_split_stats.0 += 1;
+                                fl
+                            } else {
+                                budget
+                            }
+                        } else if ch == 0 && !gms.has_shift() && left >= 2 {
+                            let em: f32 = xr[gr][0].iter().map(|v| v * v).sum();
+                            let es: f32 = xr[gr][1].iter().map(|v| v * v).sum();
+                            if em > 0.0 && es <= em * 1e-6 {
+                                self.s101_split_stats.1 += 1;
+                                // both units of a granule weigh the same: M takes S's share too
+                                budget.saturating_mul(2).min(remaining)
+                            } else {
+                                budget
+                            }
+                        } else {
+                            budget
+                        }
+                    }
+                    _ => budget,
+                };
                 // E-06i diagnosis (tests only, off by default): the granule keeps the equal
                 // split of 09 §4 instead of S2/S1 (counterfactual).
                 #[cfg(test)]
@@ -4320,14 +6777,41 @@ impl FrameEncoder {
                 } else {
                     budget
                 };
+                // S-93 C87 (14 §2.4.10): the unit's share of what is left, by the counts at
+                // the frame's common margin.
+                #[cfg(feature = "experiments")]
+                #[allow(clippy::cast_possible_truncation)] // ≤ remaining
+                let budget = match fid_r {
+                    Some(r) => {
+                        let u = gr * nch + ch;
+                        let rest: u64 = r[u..ngr * nch].iter().sum();
+                        (u64::from(remaining) * r[u])
+                            .checked_div(rest)
+                            .map_or(budget, |v| v as u32)
+                    }
+                    None => budget,
+                };
+                // S-118 X2 floor form (10 §4.10): at least `κ·N_u` of what is left.
+                #[cfg(feature = "experiments")]
+                #[allow(clippy::cast_possible_truncation)] // ≤ remaining
+                let budget = match (self.s118_floor, s118_need) {
+                    (Some(k), Some(n)) => {
+                        let fl = (u64::from(k) * n[gr * nch + ch]).min(u64::from(remaining));
+                        budget.max(fl as u32)
+                    }
+                    _ => budget,
+                };
                 // 17 §10.5: the VBR first pass has no budget to split — every unit may use
                 // the part 2 + 3 limit.
                 let budget = if self.vbr_direct { MAX_PART23 } else { budget };
                 let budget = budget.min(MAX_PART23);
-                // E-06g diagnosis (tests only, off by default): an M unit of an M/S frame
+                // E-06g diagnosis (tests) / S-90 C80 (experiments): an M unit of an M/S frame
                 // takes the shares of the frame's remaining all-zero S units as well.
                 #[cfg(test)]
-                let budget = if ms_frame && ch == 0 && crate::e06g_tests::s_share_to_m() {
+                let to_m = crate::e06g_tests::s_share_to_m() || self.eff.0;
+                #[cfg(not(test))]
+                let to_m = crate::EXPERIMENTS && self.eff.0;
+                let budget = if ms_frame && ch == 0 && to_m {
                     #[allow(clippy::cast_possible_truncation)] // ≤ 2
                     let zero_s = (gr..ngr)
                         .filter(|&g| xr[g][1].iter().all(|&v| v == 0.0))
@@ -4352,6 +6836,35 @@ impl FrameEncoder {
                 {
                     self.iso.0 = gr;
                 }
+                self.cur_gr = gr;
+                // S-92 C85 (14 §2.4.9): unsafe granules keep the equal split, safe ones blend
+                // the weighted share by `s/4`; the granule's gate for C70 below.
+                #[cfg(feature = "experiments")]
+                let budget = match self.s92 {
+                    Some((_, _, sv)) if gms.w.is_some() => {
+                        if self.s92_state.0[gr] {
+                            s91_equal
+                        } else {
+                            let (e, b) = (i64::from(s91_equal), i64::from(budget));
+                            u32::try_from(e + (b - e) * i64::from(sv) / 4).unwrap_or(budget)
+                        }
+                    }
+                    _ => budget,
+                };
+                #[cfg(feature = "experiments")]
+                {
+                    self.s92_state.1 = self.s92.is_some() && self.s92_state.0[gr];
+                    // S-94 C88 (14 §2.4.11): a NORM unit of an all-NORM frame after a coarse
+                    // granule of its channel.
+                    self.s94_state.0 = self.s94.0.is_some_and(|(_, g)| {
+                        bt[..ngr].iter().all(|&b| b == BlockType::Normal)
+                            && self.s94_state.1[ch & 1] >= g
+                    });
+                    if self.s94.0.is_some() {
+                        self.s94_stats.0 += u64::from(self.s94_state.0);
+                        self.s94_stats.1 += 1;
+                    }
+                }
                 let zero = gms.zero.then(|| self.ms_zero[gr][ch]);
                 // E-23: the plan's analysis of this unit (G1's zeroing changes the lines).
                 let an = if zero.is_none() {
@@ -4359,6 +6872,253 @@ impl FrameEncoder {
                 } else {
                     None
                 };
+                // S-97 C98 (14 §2.4.14): in a long M/S granule the S unit's surplus over its
+                // mask-level need moves to the M unit, whose sfb 21 then takes it.
+                #[cfg(feature = "experiments")]
+                if self.s98.is_some()
+                    && ms_frame
+                    && ch == 0
+                    && masks.is_some()
+                    && nch == 2
+                    && self.c98_block(bt[gr])
+                    && zero.is_none()
+                {
+                    self.s98_stats[0] += 1;
+                }
+                // Task E-96: C98 + C107 + C110 in both builds (CBR 320's default); the C100,
+                // C108 and C109 holds stay experiments.
+                #[cfg(feature = "experiments")]
+                let s98 = self.s98.filter(|_| !crate::r75::holds_c98(gr));
+                #[cfg(not(feature = "experiments"))]
+                let s98 = self.s98;
+                let budget = match (s98, ms_frame, ch, &masks) {
+                    #[cfg(feature = "experiments")]
+                    (Some(_), true, 0, Some(_))
+                        if nch == 2
+                            && bt[gr] == BlockType::Normal
+                            && zero.is_none()
+                            && self.s100.is_some()
+                            && self.s100_hold[gr] =>
+                    {
+                        // S-98 C100: the guard keeps this granule's S → M move off.
+                        self.s100_held += 1;
+                        budget
+                    }
+                    #[cfg(feature = "experiments")]
+                    (Some(_), true, 0, Some(_))
+                        if nch == 2
+                            && bt[gr] == BlockType::Normal
+                            && zero.is_none()
+                            && !self.s106_level_ok =>
+                    {
+                        // S-106 C109: the reservoir is still refilling — no move, no count.
+                        self.s106_lvl_held += 1;
+                        budget
+                    }
+                    #[cfg(feature = "experiments")]
+                    (Some(_), true, 0, Some(_))
+                        if nch == 2
+                            && bt[gr] == BlockType::Normal
+                            && zero.is_none()
+                            && self
+                                .s106_expo
+                                .is_some_and(|t| Self::c108_exposed(&xr[gr][0], &xr[gr][1], t)) =>
+                    {
+                        // S-106 C108: the S → M move would coarsen an S that reaches the
+                        // weaker channel near its level — held before any need is counted.
+                        self.s106_held += 1;
+                        budget
+                    }
+                    (Some((delta, share)), true, 0, Some(mk))
+                        if nch == 2 && self.c98_block(bt[gr]) && zero.is_none() =>
+                    {
+                        // The S unit's share if M keeps `budget`: the granule's fair pot less M.
+                        #[allow(clippy::cast_possible_truncation)] // ≤ 2
+                        let pot = remaining / (left / nch as u32).max(1);
+                        #[cfg(feature = "experiments")]
+                        let pot = if crate::r75::weights(budget_bits).is_some() {
+                            2 * budget
+                        } else {
+                            pot
+                        };
+                        let s_est = pot.saturating_sub(budget);
+                        // S-105 ①: with no room for a move the need is not counted (the same
+                        // result — the surplus is 0 whatever the need).
+                        let (need, gg0_s) = if self.s105_reuse && s_est * u32::from(share) < 8 {
+                            (s_est, 0)
+                        } else {
+                            let an_s = if self.s105_reuse {
+                                gms.peek_an(gr * nch + 1).cloned()
+                            } else {
+                                None
+                            };
+                            self.s_need(
+                                &xr[gr][1],
+                                bt[gr],
+                                ratio(gr, 1),
+                                &mk[gr][1],
+                                delta,
+                                an_s,
+                                gr,
+                            )
+                        };
+                        let surplus = s_est.saturating_sub(need) * u32::from(share) / 8;
+                        // S-105 ② C107: the M unit's mask-level gain (its preparation is kept
+                        // for its own fit), and the hold when S's would not be `k` steps finer.
+                        #[cfg(feature = "experiments")]
+                        let census = self.s105_census.is_some();
+                        #[cfg(not(feature = "experiments"))]
+                        let census = false;
+                        let gg0_m = if surplus > 0 && (self.s105_guard.is_some() || census) {
+                            let an_m = an.clone().unwrap_or_else(|| {
+                                self.band_mask(&xr[gr][0], &xr[gr][0], bt[gr], ratio(gr, 0))
+                                    .0
+                            });
+                            let mm = self.vbr_hf21_masked(&an_m, mk[gr][0], bt[gr], 0);
+                            let p = Self::prepare_masked(
+                                an_m,
+                                mm,
+                                self.init_cost(),
+                                self.cap_bt(bt[gr]),
+                            );
+                            // sfb 21's energy over its mask, dB × 10 + 1000 (census).
+                            let (e, mk21) = (p.an.energy[21], p.mask[21]);
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let r = if e > 0.0 && mk21 > 0.0 {
+                                (100.0 * crate::blocks::log2(e / mk21) * core::f32::consts::LOG10_2
+                                    + 1000.0)
+                                    .clamp(0.0, 2000.0) as u32
+                            } else {
+                                0
+                            };
+                            // M's own mask-level need, as S's (`rate at gg0 − δ`).
+                            let need_m = if p.init.zero[..p.lay.bands()].iter().all(|&z| z) {
+                                0
+                            } else {
+                                let gg = (i32::from(p.init.gg0) - i32::from(delta))
+                                    .max(rate::over_floor(&p.an, &p.sfc));
+                                rate::rate_at(&p.an, &p.sfc, gg.min(255), self.cfg.sfb_row)
+                                    .unwrap_or(u32::MAX)
+                            };
+                            self.s98_prep_m = Some((gr, p));
+                            (need_m, r)
+                        } else {
+                            (0, 0)
+                        };
+                        let (need_m, r21) = gg0_m;
+                        let surplus = match self.s105_guard {
+                            Some(k)
+                                if surplus > 0
+                                    && gg0_s > 0
+                                    && 8 * u64::from(need) >= u64::from(k) * u64::from(need_m) =>
+                            {
+                                #[cfg(feature = "experiments")]
+                                {
+                                    self.s105_held += 1;
+                                }
+                                0
+                            }
+                            _ => surplus,
+                        };
+                        // S-107 C110: the granule's move is capped at `c` bits.
+                        let surplus = match self.c98_cap(bt[gr]) {
+                            Some(c) if surplus > u32::from(c) => {
+                                #[cfg(feature = "experiments")]
+                                {
+                                    self.s107_capped += 1;
+                                }
+                                u32::from(c)
+                            }
+                            _ => surplus,
+                        };
+                        #[cfg(feature = "experiments")]
+                        {
+                            self.s105_row = [s_est, need, surplus, r21, need_m];
+                            if surplus > 0 {
+                                self.s98_stats[1] += 1;
+                                self.s98_stats[2] += u64::from(surplus);
+                            }
+                        }
+                        #[cfg(not(feature = "experiments"))]
+                        let _ = r21;
+                        (budget + surplus).min(MAX_PART23)
+                    }
+                    _ => budget,
+                };
+                #[cfg(feature = "experiments")]
+                let an_again = if self.s97.is_some() { an.clone() } else { None };
+                #[cfg(feature = "experiments")]
+                {
+                    self.s97_last = 0;
+                }
+                // R-75: the M/S share rule (nothing set: the input).
+                #[cfg(feature = "experiments")]
+                let budget = if ms_frame {
+                    crate::r75::split(gr, ch, budget, remaining)
+                } else {
+                    budget
+                };
+                // S-132 (14 §2.4.28): the side-energy split of an M/S granule's equal shares
+                // (task E-97: both builds, CBR 320's default).
+                let budget = match self.s132 {
+                    Some((a, c)) if ms_frame && nch == 2 => {
+                        if ch == 0 {
+                            let short = bt[gr] == BlockType::Short;
+                            let from = crate::s132::start_line(
+                                sfb_row,
+                                self.cfg.header.sample_rate_hz(),
+                                short,
+                            );
+                            let order = |x: &[f32; 576]| {
+                                if short {
+                                    reorder_short(x, sfb_row)
+                                } else {
+                                    *x
+                                }
+                            };
+                            let em = crate::s132::energy(&order(&xr[gr][0]), from);
+                            let es = crate::s132::energy(&order(&xr[gr][1]), from);
+                            let phi = crate::s132::phi_permille(em, es, a, c);
+                            let (m, s) = crate::s132::shares(budget, phi, remaining);
+                            self.s132_kept = Some(s);
+                            #[cfg(feature = "experiments")]
+                            {
+                                let st = &mut self.s132_stats;
+                                st[0] += 1;
+                                st[1] += u64::from(phi);
+                                st[2] += u64::from(phi > 0);
+                                st[3] += u64::from(budget - s);
+                            }
+                            m
+                        } else {
+                            self.s132_kept
+                                .take()
+                                .map_or(budget, |s| crate::s132::s_budget(s, remaining))
+                        }
+                    }
+                    _ => budget,
+                };
+                #[cfg(feature = "experiments")]
+                let budget = crate::r75::rest_of_granule(gr, ch, budget, remaining);
+                // R-62: the analysis plan's unit delta (no plan: the input).
+                #[cfg(feature = "experiments")]
+                let budget = crate::r62::unit_budget(gr, ch, budget, remaining);
+                // S-119 E1 (09 §6.13.6): C39 off unless this granule and its known
+                // neighbours are NORM (decided types only; an undecided next counts as NORM).
+                #[cfg(feature = "experiments")]
+                {
+                    let before = if gr == 0 { self.s119.1 } else { bt[gr - 1] };
+                    let after = if gr + 1 < ngr {
+                        Some(bt[gr + 1])
+                    } else {
+                        self.s119.2
+                    };
+                    self.s119.3 = self.s119.0 && !e1_steady(before, bt[gr], after);
+                }
+                // S-125 kr: the granule's own rise, read by S-123 ⓑ in `fit`.
+                self.s125_rise = st.rise[gr];
+                #[cfg(feature = "experiments")]
+                crate::r72::record_rise(self.s125_rise);
                 let mut coded = self.fit(
                     &xr[gr][ch],
                     ch,
@@ -4369,6 +7129,135 @@ impl FrameEncoder {
                     zero.as_ref(),
                     an,
                 );
+                // S-97 C97 (14 §2.4.14): one more fit of a unit whose first quantisation left
+                // `d` or more bands above the mask, with an extra from the frame's water (no
+                // loop: at most once per unit; the extra comes on top of `remaining`).
+                #[cfg(feature = "experiments")]
+                let budget = match self.s97 {
+                    Some((d, _, _, cap)) if !self.vbr_direct => {
+                        self.s97_stats[0] += 1;
+                        let (water, share) = self.s97_water;
+                        let extra = water.min(share * u32::from(cap) / 8);
+                        if self.s97_last >= u32::from(d) && extra >= 64 {
+                            let b2 = (budget + extra).min(MAX_PART23);
+                            let extra = b2 - budget;
+                            let first = coded.bits();
+                            coded = self.fit(
+                                &xr[gr][ch],
+                                ch,
+                                b2,
+                                bt[gr],
+                                ratio(gr, ch),
+                                m,
+                                zero.as_ref(),
+                                an_again,
+                            );
+                            let used = coded.bits().saturating_sub(first).min(extra);
+                            self.s97_water.0 -= extra;
+                            remaining += extra;
+                            self.s97_stats[1] += 1;
+                            self.s97_stats[2] += u64::from(extra);
+                            self.s97_stats[3] += u64::from(used);
+                            self.s97_stats[match bt[gr] {
+                                BlockType::Normal => 4,
+                                BlockType::Short => 6,
+                                _ => 5,
+                            }] += 1;
+                            b2
+                        } else {
+                            budget
+                        }
+                    }
+                    _ => budget,
+                };
+                // 14 §3.2.4 (S-80, C71): which long bands this channel slot coded (the hold;
+                // task E-90: both builds).
+                if self.rescue.is_some_and(|r| r.hold) {
+                    let lay = crate::rate::Layout::long(self.cfg.sfb_row);
+                    let mut bits = 0u32;
+                    if bt[gr] != BlockType::Short {
+                        for b in 0..=20 {
+                            if coded.ix[lay.band(b)].iter().any(|&v| v != 0) {
+                                bits |= 1 << b;
+                            }
+                        }
+                    }
+                    self.rescue_prev[ch & 1] = bits;
+                }
+                // 14 §3.2.5 (S-83): the hold's ages from the coded granule (E-93: both builds).
+                if self.hf_keep.is_some() {
+                    let lay = crate::rate::Layout::long(self.cfg.sfb_row);
+                    let now = self.keep_now;
+                    let ages = &mut self.keep_age[ch & 1];
+                    if bt[gr] == BlockType::Short {
+                        *ages = [255; 22];
+                    } else {
+                        for (b, a) in ages.iter_mut().enumerate().skip(14) {
+                            let on = coded.ix[lay.band(b)].iter().any(|&v| v != 0);
+                            *a = if !on {
+                                255
+                            } else if now & (1 << b) != 0 {
+                                a.saturating_add(1).min(254)
+                            } else {
+                                0
+                            };
+                        }
+                    }
+                }
+                // 14 §3.2.5 (S-83, measurement only): the on/off census of the coded granule.
+                #[cfg(feature = "experiments")]
+                if let (Some(c), Some(st)) = (self.flip_census.as_mut(), self.flip_stash.take()) {
+                    let lay = crate::rate::Layout::long(self.cfg.sfb_row);
+                    let last_on = &mut self.flip_prev[self.flip_slot];
+                    for (k, b) in (17..=21).enumerate() {
+                        let (z, cap, act, near) = st[k];
+                        if !act {
+                            continue;
+                        }
+                        let on = coded.ix[lay.band(b)].iter().any(|&v| v != 0);
+                        let row = &mut c[k];
+                        row[0] += 1;
+                        if on {
+                            row[1] += 1;
+                        } else if z {
+                            row[2] += 1;
+                            if near {
+                                row[7] += 1;
+                            }
+                        } else if cap {
+                            row[3] += 1;
+                        } else {
+                            row[4] += 1;
+                        }
+                        match (last_on[k], on) {
+                            (2, false) => row[5] += 1,
+                            (1, true) => row[6] += 1,
+                            _ => {}
+                        }
+                        last_on[k] = if on { 2 } else { 1 };
+                    }
+                }
+                // 14 §3.2.4 (S-80, measurement only): the census of the coded granule.
+                #[cfg(feature = "experiments")]
+                if let (Some(c), Some(st)) = (self.hole_census.as_mut(), self.hole_stash.take()) {
+                    let lay = crate::rate::Layout::long(self.cfg.sfb_row);
+                    for (k, b) in (17..=20).enumerate() {
+                        let (z, cap, act) = st[k];
+                        if !act {
+                            continue;
+                        }
+                        c[0] += 1;
+                        if coded.ix[lay.band(b)].iter().any(|&v| v != 0) {
+                            c[1] += 1;
+                        } else if z {
+                            c[2] += 1;
+                        } else if cap {
+                            c[3] += 1;
+                        } else {
+                            c[4] += 1;
+                        }
+                    }
+                }
                 if smooth_frame {
                     self.repr_gr0 = None;
                 }
@@ -4387,10 +7276,79 @@ impl FrameEncoder {
                         self.smooth_gain(&mut coded, p, r0);
                     }
                 }
+                // S-130 `ra` (09 §2.3.2): gain and scalefactors are final here; one more
+                // quantisation with the midpoints, kept when its bits fit the budget the gain
+                // search used (and the format: ≤ 8206, a Huffman plan, part2_3 ≤ 4095).
+                #[cfg(feature = "experiments")]
+                if let Some(an) = self.s130_an.take() {
+                    #[cfg(test)]
+                    let (before, kept0) =
+                        (s130_key(&coded), self.s130_stats[1] + self.s130_stats[5]);
+                    self.s130_try(&an, &mut coded, budget, sfb_row, bt[gr] == BlockType::Short);
+                    #[cfg(test)]
+                    {
+                        let after = s130_key(&coded);
+                        let kept = self.s130_stats[1] + self.s130_stats[5] > kept0;
+                        let (bits, b) = (coded.bits(), budget);
+                        let row = [
+                            before.0,
+                            before.1,
+                            after.0,
+                            after.1,
+                            bits,
+                            b,
+                            u32::from(kept),
+                        ];
+                        self.s130_log.push(row);
+                    }
+                }
+                // Task E-94: the final plan with the region search (fewer bits, same values).
+                self.region_final(&mut coded);
                 budgets[ch] = budget;
+                #[cfg(feature = "experiments")]
+                {
+                    s118_row[5 + gr * nch + ch] = budget;
+                }
                 #[cfg(test)]
                 crate::e06i_tests::log_unit(e06i_k, gr, ch, remaining, budget, coded.bits());
+                #[cfg(feature = "experiments")]
+                {
+                    let [s_est, need, moved, m21, need_m] = core::mem::take(&mut self.s105_row);
+                    let gi = self.s105_gran;
+                    if let Some(v) = self.s105_census.as_mut() {
+                        #[allow(clippy::cast_possible_truncation)] // ch ≤ 1
+                        v.push([
+                            gi,
+                            ch as u32,
+                            budget,
+                            coded.bits(),
+                            s_est,
+                            need,
+                            moved,
+                            u32::from(coded.gg),
+                            m21,
+                            need_m,
+                        ]);
+                    }
+                    if ch + 1 == nch {
+                        self.s105_gran += 1;
+                    }
+                }
                 remaining -= coded.bits();
+                // S-108 C111: the unit's drawn extra came from the reservoir, not the frame;
+                // C113: part of the unit's unused bits goes to the reservoir.
+                #[cfg(feature = "experiments")]
+                {
+                    let e = core::mem::take(&mut self.s108_extra);
+                    if let Some(c) = self.s108_carry {
+                        let unused = (budget + e).saturating_sub(coded.bits());
+                        let w = (unused * u32::from(8 - c.min(8)) / 8).min(remaining);
+                        remaining -= w;
+                        self.s108_withheld += u64::from(w);
+                    }
+                    remaining += e;
+                    self.s108_frame_extra += e;
+                }
                 left -= 1;
                 gran[ch] = Some(coded);
             }
@@ -4411,6 +7369,7 @@ impl FrameEncoder {
                         if let Some(r0) = &gr0 {
                             self.smooth_gain(g, p, r0);
                         }
+                        self.region_final(g);
                     }
                 }
                 remaining = rem_gr - gran.iter().flatten().map(Granule::bits).sum::<u32>();
@@ -4422,6 +7381,10 @@ impl FrameEncoder {
                 let Some(coded) = gran[ch].take() else {
                     continue;
                 };
+                #[cfg(feature = "experiments")]
+                {
+                    s118_row[9 + gr * nch + ch] = coded.bits();
+                }
                 #[cfg(test)]
                 rec.push((coded.ix, coded.gg, coded.sfc));
                 let gc = &mut si.gr[gr][ch];
@@ -4434,6 +7397,14 @@ impl FrameEncoder {
                 gc.scalefac_scale = coded.sfc.scale;
                 gc.preflag = coded.sfc.preflag;
                 gc.subblock_gain = coded.sfc.sbg;
+                // S-109: the SHORT census (what the side info says).
+                #[cfg(feature = "experiments")]
+                if let (Some(c), true) = (self.s109_census.as_mut(), coded.sfc.short) {
+                    c[0] += 1;
+                    c[1] += u64::from(coded.sfc.sbg != [0; 3]);
+                    c[2] += u64::from(coded.sfc.scale);
+                    c[3] += u64::from(bits);
+                }
                 // 09 §6.9 (E-05j): granule 1's shared groups of the Annex C loops.
                 #[cfg(feature = "experiments")]
                 if gr == 1 && matches!(self.cfg.quant_search, QuantSearch::IsoLoop(_)) {
@@ -4458,10 +7429,22 @@ impl FrameEncoder {
                     huffman::write(&mut pk, &coded.ix, &coded.plan, sfb_row);
                     pk.finish();
                 }
+                #[cfg(test)]
+                if let Some(log) = self.plan_log.as_mut() {
+                    log.push((coded.ix, coded.plan));
+                }
                 // 09 §9 ② (and ⑥c for `sf_repr`): part 2 + part 3 = the bits written.
                 #[cfg(test)]
                 assert_eq!(main.bit_len() - start, coded.bits() as usize);
             }
+        }
+        #[cfg(feature = "experiments")]
+        if let Some(v) = &mut self.s118_census {
+            #[allow(clippy::cast_possible_truncation)] // frames < 2^32
+            {
+                s118_row[0] = v.len() as u32;
+            }
+            v.push(s118_row);
         }
         #[cfg(test)]
         if let (Some(r), Some(v)) = (measure, &mut self.lr_nmr) {
@@ -4695,7 +7678,11 @@ impl FrameEncoder {
         let ms = match self.cfg.ms {
             MsStereo::LrOnly => false,
             MsStereo::MsAlways => true,
-            MsStereo::MsRule => st.fast(stats),
+            MsStereo::MsRule => {
+                // S-126 (12 §3.2.5): the level ① rule with its `ρ` thresholds (task E-97:
+                // both builds — CBR 320 drops both `ρ` conditions).
+                st.fast_with(stats, self.ms_rho)
+            }
             // Without `experiments` only `MsRule` gets here (the rest are refused).
             _ if !crate::EXPERIMENTS => st.fast(stats),
             MsStereo::MsHull | MsStereo::MsHullUncapped => match self.lambda_prev {
@@ -4760,6 +7747,17 @@ impl FrameEncoder {
             &bt[..ngr],
             &feat[..ngr],
         );
+        // R-70: the analysis plan's M/S choice (no plan: the input).
+        #[cfg(feature = "experiments")]
+        let ms = crate::r62::ms(ms);
+        // S-126: the frame's mode before, the coded mode and the rule inputs (CBR trace; VBR
+        // re-codes are not rolled back).
+        #[cfg(feature = "experiments")]
+        if let Some(t) = self.ms_stats_trace.as_mut() {
+            if stats.len() == 2 {
+                t.push((self.stereo.ms, ms, [stats[0], stats[1]]));
+            }
+        }
         self.stereo.commit(ms);
         // 17 §10.16 (S-64): the rule's own choice (12 §3.2 level ①, its hysteresis on its own
         // state), whatever mode the frame codes — the share `r` the next frames' `L` reads.
@@ -5658,4 +8656,79 @@ fn zone_d0(u: &hull::Unit, b: usize) -> f32 {
 pub(crate) fn floor_mul_div(n: u64, a: u64, b: u64) -> u64 {
     debug_assert!(a < 1 << 32 && 0 < b && b < 1 << 32);
     (n / b).saturating_mul(a).saturating_add((n % b) * a / b)
+}
+
+/// S-96 C93 (14 §2.4.13): whether a long unit's band energies `e` are quiet and sparse — the
+/// sum below `level` dB (`10·log₁₀ ΣE_b`, decoder scale) and at most `bands` bands within
+/// 30 dB of the loudest. `10^{d/10}` is read as `2^{340·d/1024}` ([`crate::vbr::scale_of`]).
+#[cfg(feature = "experiments")]
+pub(crate) fn quiet_sparse(e: &[f32], level: i8, bands: u8) -> bool {
+    let sum: f32 = e.iter().sum();
+    if sum <= 0.0 || sum >= crate::vbr::scale_of(i32::from(level) * 340) {
+        return false;
+    }
+    let top = e.iter().copied().fold(0.0f32, f32::max);
+    let floor = top * crate::vbr::scale_of(-30 * 340);
+    e.iter().filter(|&&v| v >= floor).count() <= usize::from(bands)
+}
+
+/// S-97 C97 (14 §2.4.14): the bands of a coded unit whose reconstruction noise is above its
+/// mask (bands with energy and a mask only) — the unit's own quantisation result, no PE.
+#[cfg(feature = "experiments")]
+#[allow(clippy::needless_range_loop)] // b indexes the energies, the mask and the layout
+fn distorted_bands(
+    x: &[f32; 576],
+    g: &Granule,
+    lay: Layout,
+    an: &Analysed,
+    mask: &[f32; rate::MAX_BANDS],
+) -> u32 {
+    let mut n = 0;
+    for b in 0..lay.bands() {
+        if an.energy[b] > 0.0 && mask[b] > 0.0 {
+            let e = g.sfc.exponent(i32::from(g.gg), b);
+            if rate::band_noise_in(x, &g.ix, e, &lay, b) > mask[b] {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// S-118 X2 (design 10 §4.10): the units' shares `r_u = (8 − α)·mean(N) + α·N_u` (α in
+/// eighths), each at least 1; units past `n` are 0.
+#[cfg(feature = "experiments")]
+pub(crate) fn x2_shares(need: [u64; 4], alpha: u8, n: usize) -> [u64; 4] {
+    let a = u64::from(alpha.min(8));
+    let mean = need[..n].iter().sum::<u64>() / n.max(1) as u64;
+    let mut r = [0u64; 4];
+    for u in 0..n {
+        r[u] = ((8 - a) * mean + a * need[u]).max(1);
+    }
+    r
+}
+
+/// S-119 E1 (design 09 §6.13.6): a granule is steady when it and the granule before it are
+/// NORM and the next granule, if already decided, is neither START nor SHORT.
+#[cfg(feature = "experiments")]
+pub(crate) fn e1_steady(prev: BlockType, cur: BlockType, next: Option<BlockType>) -> bool {
+    cur == BlockType::Normal
+        && prev == BlockType::Normal
+        && !matches!(next, Some(BlockType::Start | BlockType::Short))
+}
+
+/// S-130 test: a unit's gain and an FNV hash of all its scalefactor fields.
+#[cfg(all(test, feature = "experiments"))]
+fn s130_key(g: &Granule) -> (u32, u32) {
+    let s = &g.sfc;
+    let mut h = 0x811c_9dc5u32;
+    let mut eat = |v: u32| h = (h ^ v).wrapping_mul(0x0100_0193);
+    s.sf.iter().chain(&s.sbg).for_each(|&v| eat(u32::from(v)));
+    s.scfsi.iter().for_each(|&v| eat(u32::from(v)));
+    eat(u32::from(s.short));
+    eat(u32::from(s.scale));
+    eat(u32::from(s.preflag));
+    eat(u32::from(s.compress));
+    eat(s.part2);
+    (u32::from(g.gg), h)
 }

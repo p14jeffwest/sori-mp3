@@ -822,17 +822,55 @@ impl GranuleStats {
     }
 
     /// The switch-on rule (12 §3.2): `p ≥ 0.7` ∨ 6 dB between `E_S` and `E_M` (either way —
-    /// near mono or near antiphase) ∨ `ρ > 0.8`.
+    /// near mono or near antiphase) ∨ `ρ > 0.8`. (Tests; the coder calls [`Self::rule_on_with`].)
+    #[cfg(test)]
     pub fn rule_on(&self) -> bool {
-        let (lo, hi) = (self.e_s.min(self.e_m), self.e_s.max(self.e_m));
-        self.p >= 0.7 || lo < hi * DIFF_6DB || self.rho_sq > 0.64
+        self.rule_on_with(RhoRule::DEFAULT)
     }
 
     /// The switch-off rule (12 §3.2, one step looser): `p < 0.6` ∧ not 5 dB apart ∧
-    /// `|ρ| ≤ 0.75`.
+    /// `|ρ| ≤ 0.75`. (Tests; the coder calls [`Self::rule_off_with`].)
+    #[cfg(test)]
     pub fn rule_off(&self) -> bool {
+        self.rule_off_with(RhoRule::DEFAULT)
+    }
+
+    /// [`Self::rule_on`] with the `ρ` branch of `r` (12 §3.2.5, S-126): `r.on = None` drops
+    /// the branch (the rule is A ∨ B), `Some(t)` is `ρ|ρ| > t` (t = ρ²).
+    pub fn rule_on_with(&self, r: RhoRule) -> bool {
         let (lo, hi) = (self.e_s.min(self.e_m), self.e_s.max(self.e_m));
-        self.p < 0.6 && lo >= hi * DIFF_5DB && self.rho_sq.abs() <= 0.5625
+        self.p >= 0.7 || lo < hi * DIFF_6DB || r.on.is_some_and(|t| self.rho_sq > t)
+    }
+
+    /// [`Self::rule_off`] with the `ρ` term of `r` (12 §3.2.5, S-126): `r.off = None` drops
+    /// the term (the off rule no longer needs `|ρ|` small), `Some(t)` is `|ρ|ρ|| ≤ t`.
+    pub fn rule_off_with(&self, r: RhoRule) -> bool {
+        let (lo, hi) = (self.e_s.min(self.e_m), self.e_s.max(self.e_m));
+        self.p < 0.6 && lo >= hi * DIFF_5DB && r.off.is_none_or(|t| self.rho_sq.abs() <= t)
+    }
+}
+
+/// The `ρ` thresholds of level ① (12 §3.2; S-126 §3.2.5 varies them): squared values,
+/// `None` = no `ρ` condition on that side.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RhoRule {
+    /// Switch on when `ρ|ρ| > on` (default `0.8² = 0.64`).
+    pub on: Option<f64>,
+    /// Switch off only when `|ρ|ρ|| ≤ off` (default `0.75² = 0.5625`).
+    pub off: Option<f64>,
+}
+
+impl RhoRule {
+    /// The 12 §3.2 rule: on `ρ > 0.8`, off `|ρ| ≤ 0.75`.
+    pub const DEFAULT: Self = Self {
+        on: Some(0.64),
+        off: Some(0.5625),
+    };
+}
+
+impl Default for RhoRule {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -872,13 +910,19 @@ impl StereoState {
 
     /// Level ① (12 §3.2 `fast_decide`) over the frame's granules.
     pub fn fast(&self, stats: &[GranuleStats]) -> bool {
+        self.fast_with(stats, RhoRule::DEFAULT)
+    }
+
+    /// [`Self::fast`] with the `ρ` thresholds `r` (12 §3.2.5, S-126). Same two-granule AND,
+    /// same hysteresis, no new state.
+    pub fn fast_with(&self, stats: &[GranuleStats], r: RhoRule) -> bool {
         if silent(stats) {
             return self.hysteresis(self.ms, None);
         }
         let cand = if self.ms {
-            !stats.iter().all(GranuleStats::rule_off)
+            !stats.iter().all(|g| g.rule_off_with(r))
         } else {
-            stats.iter().all(GranuleStats::rule_on)
+            stats.iter().all(|g| g.rule_on_with(r))
         };
         self.hysteresis(cand, Some(cand))
     }

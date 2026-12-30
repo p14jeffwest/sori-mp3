@@ -343,3 +343,49 @@ fn e83_progress_and_scope() {
         assert_eq!(encode_to_vec(c, &pcm).unwrap(), a, "V{q}");
     }
 }
+
+/// Task E-91 (T-182 finding): a measurement path that holds the whole input but runs the
+/// streaming encoder takes `encode`'s C68 decision with `decide_on_whole` — the flip item's
+/// bytes are `encode`'s, and without the call they are the look-ahead's.
+#[cfg(feature = "experiments")]
+#[test]
+fn e91_decide_on_whole_is_one_shot() {
+    let rate = 44_100;
+    let s = v4(rate, 1);
+    let flip = flip_item(rate, 1);
+    let one = encode(&s, &flip).unwrap();
+    let run = |whole: bool| {
+        let mut cfg = s.config().unwrap();
+        cfg.info_tag = InfoTagMode::Placeholder;
+        let mut e = Encoder::new(cfg).unwrap();
+        if whole {
+            e.decide_on_whole(&flip);
+        }
+        let mut out = Vec::new();
+        e.push(&flip).unwrap();
+        e.flush().unwrap();
+        e.drain_into(&mut out);
+        let tag = e.info_frame().unwrap().to_vec();
+        out[..tag.len()].copy_from_slice(&tag);
+        out
+    };
+    assert_eq!(run(true), one);
+    assert_ne!(
+        run(false),
+        one,
+        "the look-ahead decides the flip item otherwise"
+    );
+    // Off the V4 look-ahead it does nothing.
+    let s2 = Settings::new(rate, 1, Quality::Vbr(2));
+    let mut cfg = s2.config().unwrap();
+    cfg.info_tag = InfoTagMode::Placeholder;
+    let mut e = Encoder::new(cfg).unwrap();
+    e.decide_on_whole(&flip);
+    let mut out = Vec::new();
+    e.push(&flip).unwrap();
+    e.flush().unwrap();
+    e.drain_into(&mut out);
+    let tag = e.info_frame().unwrap().to_vec();
+    out[..tag.len()].copy_from_slice(&tag);
+    assert_eq!(out, encode(&s2, &flip).unwrap());
+}

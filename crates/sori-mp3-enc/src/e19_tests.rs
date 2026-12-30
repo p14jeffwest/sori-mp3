@@ -29,6 +29,15 @@ use crate::stereo::{audible_budget, gain_ms_capped, GainMsSplit, MsBitShift, MsS
 use crate::stream::{Encoder, EncoderConfig, Feature, InfoTagMode};
 use crate::EncodeError;
 
+/// Task E-94b (D-0487): [`crate::Encoder::new`] on the off path of the region search (the
+/// bytes pinned here predate it).
+fn encoder_new(mut c: crate::stream::EncoderConfig) -> Result<Encoder, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    Encoder::new(c)
+}
+
 /// Deterministic xorshift (no platform math anywhere in the generators).
 struct Rng(u64);
 
@@ -168,7 +177,7 @@ fn cfg(fs: u32, kbps: u16, split: GainMsSplit, always: bool) -> EncoderConfig {
 
 /// Encode in chunks of `chunk` interleaved values (0 = one push).
 fn encode_chunked(c: EncoderConfig, pcm: &[f32], chunk: usize) -> (Vec<u8>, Encoder) {
-    let mut e = Encoder::new(c).unwrap();
+    let mut e = encoder_new(c).unwrap();
     if chunk == 0 {
         e.push(pcm).unwrap();
     } else {
@@ -474,7 +483,7 @@ fn capped_granules_use_equal_split() {
     for (fs, kbps) in RATES {
         let pcm = Sig::NearMono.pcm(fs, 1.5);
         let c = cfg(fs, kbps, GainMsSplit::AudibleCapped, true);
-        let mut e = Encoder::new(c).unwrap();
+        let mut e = encoder_new(c).unwrap();
         e.coder_mut().split_log = Some(Vec::new());
         e.push(&pcm).unwrap();
         e.flush().unwrap();
@@ -537,7 +546,7 @@ fn refusals() {
         s_floor: 64,
     });
     assert_eq!(
-        Encoder::new(c).err(),
+        encoder_new(c).err(),
         Some(EncodeError::Unsupported(Feature::GainMsSplitBoth))
     );
     for q in [QuantSearch::Hull, QuantSearch::IsoLoop(IsoParts::Full)] {
@@ -545,7 +554,7 @@ fn refusals() {
         c.overrides.gain_ms_split = GainMsSplit::AudibleCapped;
         c.overrides.quant_search = q;
         assert_eq!(
-            Encoder::new(c).err(),
+            encoder_new(c).err(),
             Some(EncodeError::Unsupported(Feature::GainMsCombo)),
             "{q:?}"
         );

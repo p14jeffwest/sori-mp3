@@ -16,7 +16,37 @@ mod sig;
 
 use e09a::md5;
 use sig::Kind;
-use sori_mp3_enc::lab::{encode_to_vec, EncoderConfig, RateMode};
+use sori_mp3_enc::lab::{EncoderConfig, RateMode};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
+
+/// Tasks E-89·E-90·E-91 (D-0469·D-0470·D-0471): the bytes pinned here are main's before C70
+/// became the CBR 256 / VBR V2 default, C71 the CBR 112 / 128 default and all3 the VBR V2
+/// default — the off paths (`no_hf21`, `no_rescue`, `no_v2_all3`; task E-93 (D-0475): and
+/// `no_hf_keep` for C74's V0·V2·V4 hold; task E-94b (D-0487): and `no_region_search`, the
+/// Huffman region search of every stream; task E-95 (D-0513): and `no_short_dl`, V2's
+/// SHORT-granule `ΔL`; task E-96 (D-0560): and `no_c320_qc`, CBR 320's QC bundle).
+fn pre89(mut c: EncoderConfig) -> EncoderConfig {
+    c.overrides.no_hf21 = true;
+    c.overrides.no_rescue = true;
+    c.overrides.no_v2_all3 = true;
+    c.overrides.no_hf_keep = true;
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    c
+}
 
 const SECS: f32 = 2.0;
 
@@ -77,7 +107,7 @@ fn e38_default_vbr_is_main() {
     for (i, nch) in [1u8, 2].into_iter().enumerate() {
         let x = pcm(usize::from(nch));
         for v in 0..10u8 {
-            let got = md5(&encode_to_vec(vbr(nch, v), &x).unwrap());
+            let got = md5(&encode_to_vec(pre89(vbr(nch, v)), &x).unwrap());
             assert_eq!(got, FP_MAIN[i][usize::from(v)], "{nch} ch V{v}");
         }
     }
@@ -89,7 +119,7 @@ fn dump_e38() {
     for nch in [1u8, 2] {
         let x = pcm(usize::from(nch));
         let row: Vec<String> = (0..10u8)
-            .map(|v| md5(&encode_to_vec(vbr(nch, v), &x).unwrap()))
+            .map(|v| md5(&encode_to_vec(pre89(vbr(nch, v)), &x).unwrap()))
             .collect();
         println!("{nch} ch {row:?}");
     }
@@ -123,8 +153,8 @@ mod knobs {
     fn e38_stereo_unchanged() {
         let x = pcm(2);
         for v in 0..10u8 {
-            let want = encode_to_vec(vbr(2, v), &x).unwrap();
-            let got = encode_to_vec(with(vbr(2, v), -736, true), &x).unwrap();
+            let want = encode_to_vec(pre89(vbr(2, v)), &x).unwrap();
+            let got = encode_to_vec(pre89(with(vbr(2, v), -736, true)), &x).unwrap();
             assert_eq!(got, want, "V{v}");
         }
     }
@@ -134,17 +164,24 @@ mod knobs {
     fn e38_dl_mono_is_shifted_l() {
         let x = pcm(1);
         for v in [4u8, 6] {
-            let got = encode_to_vec(with(vbr(1, v), -500, false), &x).unwrap();
+            let got = encode_to_vec(pre89(with(vbr(1, v), -500, false)), &x).unwrap();
             let mut c = vbr(1, v);
             c.overrides.vbr_l = Some(L_V[usize::from(v)] - 500);
-            assert_eq!(got, encode_to_vec(c, &x).unwrap(), "V{v}");
-            assert_ne!(got, encode_to_vec(vbr(1, v), &x).unwrap(), "V{v} moved");
+            assert_eq!(got, encode_to_vec(pre89(c), &x).unwrap(), "V{v}");
+            assert_ne!(
+                got,
+                encode_to_vec(pre89(vbr(1, v)), &x).unwrap(),
+                "V{v} moved"
+            );
             // On top of an explicit `vbr_l`.
             let mut c = with(vbr(1, v), 300, false);
             c.overrides.vbr_l = Some(-4000);
             let mut d = vbr(1, v);
             d.overrides.vbr_l = Some(-3700);
-            assert_eq!(encode_to_vec(c, &x).unwrap(), encode_to_vec(d, &x).unwrap());
+            assert_eq!(
+                encode_to_vec(pre89(c), &x).unwrap(),
+                encode_to_vec(pre89(d), &x).unwrap()
+            );
         }
     }
 
@@ -154,7 +191,7 @@ mod knobs {
         let x = pcm(1);
         for ((v, fp), (_, l_old)) in FP_E34_MONO.into_iter().zip(L_E34) {
             let dl = l_old - L_V[usize::from(v)];
-            let got = encode_to_vec(with(vbr(1, v), dl, true), &x).unwrap();
+            let got = encode_to_vec(pre89(with(vbr(1, v), dl, true)), &x).unwrap();
             assert_eq!(md5(&got), fp, "V{v}");
         }
     }
@@ -165,16 +202,25 @@ mod knobs {
         let x = pcm(1);
         let bad = Err(EncodeError::Unsupported(Feature::VbrRef));
         let cbr = EncoderConfig::cbr(44_100, 1, 128);
-        assert_eq!(encode_to_vec(with(cbr, -100, false), &x).map(|_| ()), bad);
-        assert_eq!(encode_to_vec(with(cbr, 0, true), &x).map(|_| ()), bad);
-        let mut abr = cbr;
-        abr.mode = RateMode::Abr { kbps: 128 };
-        assert_eq!(encode_to_vec(with(abr, -100, false), &x).map(|_| ()), bad);
         assert_eq!(
-            encode_to_vec(with(vbr(1, 4), 5000, false), &x).map(|_| ()),
+            encode_to_vec(pre89(with(cbr, -100, false)), &x).map(|_| ()),
             bad
         );
-        assert!(encode_to_vec(with(vbr(1, 4), 4096, false), &x).is_ok());
+        assert_eq!(
+            encode_to_vec(pre89(with(cbr, 0, true)), &x).map(|_| ()),
+            bad
+        );
+        let mut abr = cbr;
+        abr.mode = RateMode::Abr { kbps: 128 };
+        assert_eq!(
+            encode_to_vec(pre89(with(abr, -100, false)), &x).map(|_| ()),
+            bad
+        );
+        assert_eq!(
+            encode_to_vec(pre89(with(vbr(1, 4), 5000, false)), &x).map(|_| ()),
+            bad
+        );
+        assert!(encode_to_vec(pre89(with(vbr(1, 4), 4096, false)), &x).is_ok());
     }
 }
 
@@ -187,8 +233,8 @@ fn e38_old_key_alone_mono() {
     for (v, same) in [(4u8, true), (6, false)] {
         let mut c = vbr(1, v);
         c.overrides.vbr_mono_seg_old = true;
-        let a = encode_to_vec(c, &x).unwrap();
-        let b = encode_to_vec(vbr(1, v), &x).unwrap();
+        let a = encode_to_vec(pre89(c), &x).unwrap();
+        let b = encode_to_vec(pre89(vbr(1, v)), &x).unwrap();
         assert_eq!(a == b, same, "V{v}");
     }
 }

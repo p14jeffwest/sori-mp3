@@ -197,6 +197,16 @@ pub fn choose(
         if !tried || (s == rule.scale && p == rule.preflag) {
             continue; // `Rule` itself is the starting cost
         }
+        // R-64 arm (b): no scale 1 in a SHORT unit (nothing set: every candidate tried).
+        // S-109 C114: no scale 1 in a SHORT unit.
+        #[cfg(feature = "experiments")]
+        if s && !crate::r64::scale1_allowed(lay) {
+            continue;
+        }
+        // (Task E-96: C114 in both builds.)
+        if s && lay.short_scale0 && lay.is_short() {
+            continue;
+        }
         let Some(c) = candidate(lay, gg, rule, &coded, s, p) else {
             continue;
         };

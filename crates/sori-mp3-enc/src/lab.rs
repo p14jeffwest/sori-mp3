@@ -24,6 +24,7 @@ pub use crate::abr::keep_reset;
 pub use crate::abr::{AbrKnobs, AbrRec, LeqRec};
 pub use crate::attack::{HfBand, OnsetRule};
 pub use crate::bandwidth::{BandHysteresis, RateReason, SampleRateAdvice};
+pub use crate::bandwidth::{Hf21, Hf21Guard, HfKeep, Reach, Rescue};
 pub use crate::blocks::{AttackStereo, OnsetGate, PreGateHf};
 #[cfg(feature = "experiments")]
 pub use crate::blocks::{HfTonalGuard, TonalWin};
@@ -36,6 +37,9 @@ pub use crate::elastic::{
 };
 #[cfg(feature = "experiments")]
 pub use crate::encoder::Quantiser;
+/// S-108 (design 10 §4.9): C111 the need draw.
+#[cfg(feature = "experiments")]
+pub use crate::encoder::{RiseTable, S108Need};
 #[cfg(feature = "experiments")]
 pub use crate::guard::{GuardStats, OverflowGuard};
 pub use crate::holefill::HfHoleFill;
@@ -81,8 +85,11 @@ pub use crate::vbr::{
     gk_v1_item_l, gk_v1_item_l_at, item_kbps_tenth, round_tenth, GK_V1_BETA, GK_V1_KBAR, GK_V1_L1,
     GK_V1_LIGHT_F, GK_V1_LIGHT_S, GK_V1_L_PRIME, GK_V1_L_PRIME_F, GK_V1_SHORT_S,
 };
-/// S-67 G-k; task E-83: both builds (VBR V4's default [`GK_V4`] at [`GK_V4_L_PRIME`]).
-pub use crate::vbr::{GkTilt, GK_DL_MAX, GK_V4, GK_V4_L_PRIME};
+/// S-67 G-k; task E-83: both builds (VBR V4's default [`GK_V4`] at [`GK_V4_L_PRIME`]); task
+/// E-91: VBR V2's all3 ([`GK_V2`] at [`GK_V2_L_PRIME`], the C72 hold [`V2_HOLD`]).
+pub use crate::vbr::{
+    GkTilt, ReservoirHold, GK_DL_MAX, GK_V2, GK_V2_L_PRIME, GK_V4, GK_V4_L_PRIME, V2_HOLD,
+};
 #[cfg(feature = "experiments")]
 pub use crate::vbr::{LSchedule, L_SCHEDULE_DELTA_MAX, L_SCHEDULE_MAX};
 #[cfg(feature = "experiments")]

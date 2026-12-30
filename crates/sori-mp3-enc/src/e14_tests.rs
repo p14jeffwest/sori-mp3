@@ -34,9 +34,31 @@ use crate::e05f_tests::{clap_signal, zeros_and_fill};
 use crate::encoder::{flat_gain, Capture};
 use crate::rate::{self, init_shaped, shaped_sf, Layout, MAX_BANDS};
 use crate::{
-    encode_to_vec, EncodeError, Encoder, EncoderConfig, Feature, InfoTagMode, IsoParts,
-    QuantSearch, QuantShape, Quantiser, SfCap,
+    EncodeError, Encoder, EncoderConfig, Feature, InfoTagMode, IsoParts, QuantSearch, QuantShape,
+    Quantiser, SfCap,
 };
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: crate::stream::EncoderConfig,
+    pcm: &[f32],
+) -> Result<alloc::vec::Vec<u8>, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    crate::stream::encode_to_vec(c, pcm)
+}
+
+/// Task E-94b (D-0487): [`crate::Encoder::new`] on this file's off path (as its
+/// `encode_to_vec`).
+fn encoder_new(mut c: crate::stream::EncoderConfig) -> Result<Encoder, crate::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    Encoder::new(c)
+}
 
 /// The α grid of the measurement (D-0164 ②): 0, ⅛, ¼, ½, 1.
 const GRID: [QuantShape; 5] = [
@@ -74,7 +96,7 @@ pub(crate) fn row_of(fs: u32) -> usize {
 
 /// Encode `pcm` with the gain path's per-unit capture on.
 pub(crate) fn captures(c: EncoderConfig, pcm: &[f32]) -> Vec<Capture> {
-    let mut e = Encoder::new(c).unwrap();
+    let mut e = encoder_new(c).unwrap();
     e.coder_mut().capture = Some(Vec::new());
     e.push(pcm).unwrap();
     e.flush().unwrap();
@@ -390,7 +412,7 @@ fn deterministic() {
             for step in [1usize, 577, 8195] {
                 let mut c = c;
                 c.info_tag = InfoTagMode::Placeholder;
-                let mut e = Encoder::new(c).unwrap();
+                let mut e = encoder_new(c).unwrap();
                 let mut out = Vec::new();
                 for part in pcm.chunks(step * 2) {
                     e.push(part).unwrap();
@@ -414,7 +436,7 @@ fn deterministic() {
 /// independent flags are accepted.
 #[test]
 fn refused() {
-    let err = |c: EncoderConfig| Encoder::new(c).err();
+    let err = |c: EncoderConfig| encoder_new(c).err();
     let un = |f| Some(EncodeError::Unsupported(f));
     for k in [0u8, 8, 9, 255] {
         let c = cfg(44_100, 2, 128, QuantShape::Partial { eighths: k });

@@ -247,7 +247,103 @@ pub fn quant(a: f32, step: f32) -> Option<u32> {
     if w > 8206.5 {
         return None;
     }
-    Some(w as u32)
+    #[cfg(feature = "experiments")]
+    let q = crate::r72::nearest(
+        a * step,
+        s129_round(
+            a * step,
+            w as u32,
+            ROUND_MODE.load(core::sync::atomic::Ordering::Relaxed),
+        ),
+    );
+    #[cfg(not(feature = "experiments"))]
+    let q = w as u32;
+    Some(q)
+}
+
+/// S-129 (09 §2.3.1): which decision boundaries `quant` uses for `k ≥ 1` — 0 the ISO
+/// `k + 0.5946` (09 §2.3, the default), 1 the reconstruction midpoints [`s129_bound`] (`rn`),
+/// 2 halfway between the two (`rh`). Process-wide (like the R-74 hooks): a measurement knob,
+/// set through `Encoder::set_round_kernel` before encoding. Only with `experiments`.
+#[cfg(feature = "experiments")]
+pub(crate) static ROUND_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// `t_k` for `k = 1 … 16`, the `f32` nearest the exact
+/// `((k^(4/3) + (k+1)^(4/3)) / 2)^(3/4)` (computed at 40 digits).
+#[cfg(feature = "experiments")]
+#[allow(clippy::excessive_precision, clippy::unreadable_literal)]
+const T_LOW: [f32; 16] = [
+    1.527_987_8,
+    2.516_710_5,
+    3.511_920_7,
+    4.509_266_9,
+    5.507_579_8,
+    6.506_412_5,
+    7.505_557,
+    8.504_903,
+    9.504_387,
+    10.503_969,
+    11.503_624,
+    12.503_334,
+    13.503_087,
+    14.502_873,
+    15.502_688,
+    16.502_525,
+];
+
+/// S-129 (09 §2.3.1): the decision boundary between `k` and `k + 1` (`k ≥ 1`) that halves the
+/// distance to the two reconstruction levels `k^(4/3)` and `(k+1)^(4/3)` in the `|x|^(3/4)`
+/// domain: `t_k = ((k^(4/3) + (k+1)^(4/3)) / 2)^(3/4)` (Lloyd–Max midpoint). `k ≤ 16` from
+/// [`T_LOW`]; above, `h + 1/(24 h)` with `h = k + 1/2` in `f32` equals the `f32` of the exact
+/// value for every `k` in 17…8205 (tested against the exact value for all `k`).
+#[cfg(feature = "experiments")]
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // k ≤ 8205
+pub fn s129_bound(k: u32) -> f32 {
+    if (1..=16).contains(&k) {
+        return T_LOW[k as usize - 1];
+    }
+    let h = k as f32 + 0.5;
+    h + 1.0 / (24.0 * h)
+}
+
+/// S-129: the boundary between `k` and `k + 1` for `mode` (0: `k + 0.5946`).
+#[cfg(feature = "experiments")]
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // k ≤ 8205
+pub fn s129_mode_bound(k: u32, mode: u8) -> f32 {
+    let iso = k as f32 + (1.0 - ROUND);
+    match mode {
+        1 => s129_bound(k),
+        2 => f32::midpoint(iso, s129_bound(k)),
+        _ => iso,
+    }
+}
+
+/// S-130 (09 §2.3.2): [`quant`] with the boundaries of `mode` given here instead of the
+/// process-wide [`ROUND_MODE`] (and without the R-74 hook) — the `ra` step quantises once
+/// with the midpoints at the gain and scalefactors the ISO search already fixed.
+#[cfg(feature = "experiments")]
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0 ≤ w ≤ 8206.5
+pub fn quant_with(a: f32, step: f32, mode: u8) -> Option<u32> {
+    let w = a * step + ROUND;
+    if w > 8206.5 {
+        return None;
+    }
+    Some(s129_round(a * step, w as u32, mode))
+}
+
+/// S-129: `q = trunc(y + 0.4054)` moved up by one when `y` passes the `mode` boundary
+/// between `q` and `q + 1` (`q ≥ 1`; every `mode` boundary lies below the ISO one, so the
+/// value only ever moves up, and never past [`MAX_IX`]). `k = 0` keeps 0.5946.
+#[cfg(feature = "experiments")]
+#[inline]
+fn s129_round(y: f32, q: u32, mode: u8) -> u32 {
+    if mode == 0 || q == 0 || q >= MAX_IX {
+        return q;
+    }
+    q + u32::from(y >= s129_mode_bound(q, mode))
 }
 
 /// Quantise a granule at exponent `e = gg − 210` (scalefactors 0, E-01): `ix[i]` with the
@@ -567,6 +663,45 @@ mod tests {
             }
         }
         assert!(checked > 10_000, "{checked} {near}");
+    }
+
+    /// S-129: `s129_bound(k)` is the `f32` of the exact midpoint boundary for every
+    /// `k = 1 … 8205`; it lies between the ISO boundary and `k + 1/2`; the modes order
+    /// `rn ≤ rh ≤ iso`; `k = 0` keeps 0.5946 in every mode.
+    #[cfg(feature = "experiments")]
+    #[test]
+    fn s129_bounds_match_exact() {
+        let mut off = 0;
+        for k in 1..MAX_IX {
+            let kf = f64::from(k);
+            let exact = f64::midpoint(kf.powf(4.0 / 3.0), (kf + 1.0).powf(4.0 / 3.0)).powf(0.75);
+            let b = s129_bound(k);
+            if b != exact as f32 {
+                off += 1;
+            }
+            assert!(ulps(b, exact as f32) <= 1, "{k} {b} {exact}");
+            assert!(
+                f64::from(b) >= kf + 0.5 && f64::from(b) < kf + 0.5946,
+                "{k}"
+            );
+            let (rn, rh, iso) = (
+                s129_mode_bound(k, 1),
+                s129_mode_bound(k, 2),
+                s129_mode_bound(k, 0),
+            );
+            assert!(rn <= rh && rh <= iso, "{k}");
+        }
+        assert_eq!(off, 0, "boundaries off the f32 of the exact value");
+        for m in 0..3 {
+            assert_eq!(s129_round(0.5945, 0, m), 0);
+        }
+        // 1.53 rounds to 2 at the midpoints (1.528), stays 1 under ISO (1.5946) and rh (1.561).
+        assert_eq!(s129_round(1.53, 1, 0), 1);
+        assert_eq!(s129_round(1.53, 1, 1), 2);
+        assert_eq!(s129_round(1.53, 1, 2), 1);
+        assert_eq!(s129_round(1.57, 1, 2), 2);
+        // Never past MAX_IX.
+        assert_eq!(s129_round(8206.4, 8206, 1), 8206);
     }
 
     #[test]

@@ -25,11 +25,41 @@ use sig::{signal, Kind};
 use sig22::{attack, Attack};
 use sori_mp3_enc::{
     lab::{
-        encode_to_vec, EncoderConfig, GainMsSplit, GainMsStats, InfoTagMode, MsStereo, Overrides,
-        Preset, RateMode, RateSelect, RateTable, StereoMode,
+        EncoderConfig, GainMsSplit, GainMsStats, InfoTagMode, MsStereo, Overrides, Preset,
+        RateMode, RateSelect, RateTable, StereoMode,
     },
     EncodeError, Encoder,
 };
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
+
+/// Tasks E-89·E-90·E-91 (D-0469·D-0470·D-0471): the bytes pinned here are main's before C70
+/// became the CBR 256 / VBR V2 default, C71 the CBR 112 / 128 default and all3 the VBR V2
+/// default — the off paths (`no_hf21`, `no_rescue`, `no_v2_all3`; task E-93 (D-0475): and
+/// `no_hf_keep` for C74's V0·V2·V4 hold; task E-94b (D-0487): and `no_region_search`, the
+/// Huffman region search of every stream; task E-95 (D-0513): and `no_short_dl`, V2's
+/// SHORT-granule `ΔL`; task E-96 (D-0560): and `no_c320_qc`, CBR 320's QC bundle).
+fn pre89(mut c: EncoderConfig) -> EncoderConfig {
+    c.overrides.no_hf21 = true;
+    c.overrides.no_rescue = true;
+    c.overrides.no_v2_all3 = true;
+    c.overrides.no_hf_keep = true;
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    c
+}
 
 /// The E-23 inputs: wide stereo, near-mono, L = R (the near-mono left channel on both),
 /// clicks (1 s) and castanets (1.5 s).
@@ -325,7 +355,7 @@ fn pcm(c: &EncoderConfig, s: Sig) -> Vec<f32> {
 }
 
 fn enc(c: EncoderConfig, s: Sig) -> Result<Vec<u8>, EncodeError> {
-    encode_to_vec(c, &pcm(&c, s))
+    encode_to_vec(pre89(c), &pcm(&c, s))
 }
 
 fn md5_of(c: EncoderConfig, s: Sig) -> String {
@@ -343,7 +373,7 @@ fn off(mut c: EncoderConfig) -> EncoderConfig {
 }
 
 fn stats(c: EncoderConfig, s: Sig) -> GainMsStats {
-    let mut e = Encoder::new(c).unwrap();
+    let mut e = Encoder::new(pre89(c)).unwrap();
     e.push(&pcm(&c, s)).unwrap();
     e.flush().unwrap();
     e.stats().gain_ms
@@ -546,7 +576,7 @@ fn explicit_values_need_experiments() {
     let with = |f: &dyn Fn(&mut Overrides)| {
         let mut c = EncoderConfig::cbr(44_100, 2, 128);
         f(&mut c.overrides);
-        Encoder::new(c).err()
+        Encoder::new(pre89(c)).err()
     };
     assert_eq!(with(&|o| o.gain_ms_split = GainMsSplit::AudibleCapped), exp);
     assert_eq!(with(&|o| o.ms_stereo = MsStereo::MsAlways), exp);
@@ -572,7 +602,7 @@ fn gain_ms_side_metric() {
         // MsAlways: every granule of the stream is an M/S granule.
         let frames = {
             let c = seg(44_100, kbps);
-            let mut e = Encoder::new(c).unwrap();
+            let mut e = Encoder::new(pre89(c)).unwrap();
             e.push(&pcm(&c, WIDE)).unwrap();
             e.flush().unwrap();
             e.stats().ms_frames
@@ -620,10 +650,10 @@ fn deterministic_across_push_chunks() {
     let mut c = seg(48_000, 64);
     c.info_tag = InfoTagMode::None;
     let x = pcm(&c, NEAR);
-    let whole = encode_to_vec(c, &x).unwrap();
-    assert_eq!(whole, encode_to_vec(c, &x).unwrap(), "two runs");
+    let whole = encode_to_vec(pre89(c), &x).unwrap();
+    assert_eq!(whole, encode_to_vec(pre89(c), &x).unwrap(), "two runs");
     for chunk in [1usize, 577, 8195] {
-        let mut e = Encoder::new(c).unwrap();
+        let mut e = Encoder::new(pre89(c)).unwrap();
         let mut out = Vec::new();
         for part in x.chunks(2 * chunk) {
             e.push(part).unwrap();

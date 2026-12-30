@@ -20,7 +20,31 @@ mod sig22;
 use e09a::md5;
 use sig::Kind;
 use sig22::Attack;
-use sori_mp3_enc::lab::{encode_to_vec, EncoderConfig, RateMode};
+use sori_mp3_enc::lab::{EncoderConfig, RateMode};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
+
+/// Task E-94b (D-0487): `Encoder::new` on this file's off path (as its `encode_to_vec`).
+#[cfg(feature = "experiments")]
+fn encoder_new(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+) -> Result<sori_mp3_enc::Encoder, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::Encoder::new(c)
+}
 
 const SECS: f32 = 3.0;
 
@@ -112,7 +136,7 @@ mod knobs {
     use super::*;
     use sori_mp3_enc::{
         lab::{AbrKnobs, Feature, InfoTagMode},
-        EncodeError, Encoder,
+        EncodeError,
     };
 
     /// Encode with the trace on; the stream bytes, the ABR trace and the `L_eq` trace.
@@ -122,7 +146,7 @@ mod knobs {
     ) -> (Vec<u8>, Option<i32>, Vec<sori_mp3_enc::lab::AbrRec>, usize) {
         let mut c = c;
         c.info_tag = InfoTagMode::Placeholder;
-        let mut e = Encoder::new(c).unwrap();
+        let mut e = encoder_new(c).unwrap();
         e.set_trace(true);
         let mut out = Vec::new();
         e.push(x).unwrap();
@@ -236,7 +260,7 @@ mod knobs {
             let mut c = abr(44_100, 2, 128);
             c.overrides.abr_knobs = kn;
             assert_eq!(
-                Encoder::new(c).err(),
+                encoder_new(c).err(),
                 Some(EncodeError::Unsupported(Feature::AbrKnobRange)),
                 "{kn:?}"
             );

@@ -17,7 +17,37 @@ mod sig;
 
 use e09a::md5;
 use sig::Kind;
-use sori_mp3_enc::lab::{encode_to_vec, EncoderConfig};
+use sori_mp3_enc::lab::EncoderConfig;
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
+
+/// Tasks E-89·E-90·E-91 (D-0469·D-0470·D-0471): the bytes pinned here are main's before C70
+/// became the CBR 256 / VBR V2 default, C71 the CBR 112 / 128 default and all3 the VBR V2
+/// default — the off paths (`no_hf21`, `no_rescue`, `no_v2_all3`; task E-93 (D-0475): and
+/// `no_hf_keep` for C74's V0·V2·V4 hold; task E-94b (D-0487): and `no_region_search`, the
+/// Huffman region search of every stream; task E-95 (D-0513): and `no_short_dl`, V2's
+/// SHORT-granule `ΔL`; task E-96 (D-0560): and `no_c320_qc`, CBR 320's QC bundle).
+fn pre89(mut c: EncoderConfig) -> EncoderConfig {
+    c.overrides.no_hf21 = true;
+    c.overrides.no_rescue = true;
+    c.overrides.no_v2_all3 = true;
+    c.overrides.no_hf_keep = true;
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    c
+}
 
 const SECS: f32 = 2.0;
 const KINDS: [Kind; 2] = [Kind::Wide, Kind::Clicks];
@@ -52,7 +82,7 @@ fn e40_default_cbr_is_main() {
     for (i, &k) in KINDS.iter().enumerate() {
         let x = pcm(k);
         for (j, &r) in RATES.iter().enumerate() {
-            let got = md5(&encode_to_vec(main_cbr(r), &x).unwrap());
+            let got = md5(&encode_to_vec(pre89(main_cbr(r)), &x).unwrap());
             assert_eq!(got, FP_MAIN[i][j], "{k:?} {r}");
         }
     }
@@ -65,7 +95,7 @@ fn dump_e40() {
         let x = pcm(k);
         let row: Vec<String> = RATES
             .iter()
-            .map(|&r| md5(&encode_to_vec(main_cbr(r), &x).unwrap()))
+            .map(|&r| md5(&encode_to_vec(pre89(main_cbr(r)), &x).unwrap()))
             .collect();
         println!("{k:?} {row:?}");
     }
@@ -74,14 +104,14 @@ fn dump_e40() {
         let x = pcm(k);
         println!(
             "pdg {k:?} {}",
-            md5(&encode_to_vec(exp::pdg(0, 0), &x).unwrap())
+            md5(&encode_to_vec(pre89(exp::pdg(0, 0)), &x).unwrap())
         );
     }
 }
 
 #[cfg(feature = "experiments")]
 mod exp {
-    use super::{e09a::md5, encode_to_vec, main_cbr, pcm, EncoderConfig, Kind};
+    use super::{e09a::md5, encode_to_vec, main_cbr, pcm, pre89, EncoderConfig, Kind};
     use sori_mp3_enc::lab::{PmCap, Tonality};
 
     /// T-112 `96-pdg`'s encoder values on the library default 96 (Ⓟ+a2, C39 4, C40 1 dB),
@@ -121,7 +151,7 @@ mod exp {
     #[test]
     fn e40_pdg_knobs_off_is_main() {
         for (i, k) in [Kind::Wide, Kind::Clicks].into_iter().enumerate() {
-            let got = md5(&encode_to_vec(pdg(0, 0), &pcm(k)).unwrap());
+            let got = md5(&encode_to_vec(pre89(pdg(0, 0)), &pcm(k)).unwrap());
             assert_eq!(got, FP_PDG[i], "{k:?}");
         }
     }
@@ -130,7 +160,7 @@ mod exp {
     #[test]
     fn e40_knobs_move_clicks() {
         let x = pcm(Kind::Clicks);
-        let base = md5(&encode_to_vec(pdg(0, 0), &x).unwrap());
+        let base = md5(&encode_to_vec(pre89(pdg(0, 0)), &x).unwrap());
         for (off, floor, dense) in [
             (1, 0, 0),
             (0, 1, 0),
@@ -139,10 +169,10 @@ mod exp {
             (1, 2, 0),
             (0, 0, 5),
         ] {
-            let got = md5(&encode_to_vec(pdg3(off, floor, dense), &x).unwrap());
+            let got = md5(&encode_to_vec(pre89(pdg3(off, floor, dense)), &x).unwrap());
             assert_ne!(got, base, "① {off} ② {floor} ③ {dense}");
         }
-        let got = md5(&encode_to_vec(pdg4(0, 0, 0, 2), &x).unwrap());
+        let got = md5(&encode_to_vec(pre89(pdg4(0, 0, 0, 2)), &x).unwrap());
         assert_ne!(got, base, "④ 2");
     }
 
@@ -151,13 +181,13 @@ mod exp {
     fn e40_knobs_without_c40_are_noop() {
         for k in [Kind::Wide, Kind::Clicks] {
             let x = pcm(k);
-            let base = md5(&encode_to_vec(main_cbr(96), &x).unwrap());
+            let base = md5(&encode_to_vec(pre89(main_cbr(96)), &x).unwrap());
             let mut c = main_cbr(96);
             c.overrides.em_off_switch = true;
             c.overrides.em_draw_floor = 2;
             c.overrides.em_dense_gate = 5;
             c.overrides.em_resv_gate = 2;
-            assert_eq!(md5(&encode_to_vec(c, &x).unwrap()), base, "{k:?}");
+            assert_eq!(md5(&encode_to_vec(pre89(c), &x).unwrap()), base, "{k:?}");
         }
     }
 
@@ -165,9 +195,9 @@ mod exp {
     #[test]
     fn e40_knob_ranges() {
         let x = pcm(Kind::Wide);
-        assert!(encode_to_vec(pdg(0, 3), &x).is_err());
-        assert!(encode_to_vec(pdg3(0, 0, 51), &x).is_err());
-        assert!(encode_to_vec(pdg4(0, 0, 0, 9), &x).is_err());
-        assert!(encode_to_vec(pdg4(0, 2, 50, 8), &x).is_ok());
+        assert!(encode_to_vec(pre89(pdg(0, 3)), &x).is_err());
+        assert!(encode_to_vec(pre89(pdg3(0, 0, 51)), &x).is_err());
+        assert!(encode_to_vec(pre89(pdg4(0, 0, 0, 9)), &x).is_err());
+        assert!(encode_to_vec(pre89(pdg4(0, 2, 50, 8)), &x).is_ok());
     }
 }

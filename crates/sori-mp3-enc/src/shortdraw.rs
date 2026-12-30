@@ -138,11 +138,41 @@ pub fn step_draw_q(
     outer_bits: u32,
     last: bool,
 ) -> DrawStep {
-    let weight = |r: ShortDrawRule, b: BlockType| weight(r, start, b);
+    let w: [u32; 2] = core::array::from_fn(|g| bt.get(g).map_or(0, |&b| weight(rule, start, b)));
+    step_weighted(
+        rule,
+        &w[..bt.len()],
+        state,
+        bt,
+        q,
+        q_draw,
+        slots,
+        max_begin,
+        outer_bits,
+        last,
+    )
+}
+
+/// [`step_draw_q`] with the class weight of each granule given (`w`, eighths of a SHORT
+/// granule, one per granule of `bt`) — S-96 C92 (14 §2.4.13) re-weights a run's head and
+/// tail SHORT granules; [`step_draw_q`] passes the 10 §4.8 weights.
+#[allow(clippy::too_many_arguments)]
+pub fn step_weighted(
+    rule: ShortDrawRule,
+    w: &[u32],
+    state: &mut DrawState,
+    bt: &[BlockType],
+    q: u32,
+    q_draw: u32,
+    slots: u32,
+    max_begin: u32,
+    outer_bits: u32,
+    last: bool,
+) -> DrawStep {
     let q_t = max_begin * 4 / 5;
     // Recovery guard ②: the debt never exceeds the gap below the long-run level ⌊0.8·Q_max⌋.
     state.debt = state.debt.min(q_t.saturating_sub(q));
-    let class: u32 = bt.iter().map(|&b| weight(rule, b)).sum();
+    let class: u32 = w.iter().sum();
     let hi = 8 * (q + slots);
     let mut out = DrawStep {
         class,
@@ -166,13 +196,13 @@ pub fn step_draw_q(
             // Split the drawn bits over the SHORT-class granules by weight.
             let mut left = extra;
             let n = bt.len();
-            for (g, &b) in bt.iter().enumerate() {
-                let w = weight(rule, b);
-                if w == 0 {
+            for g in 0..n {
+                let wg = w[g];
+                if wg == 0 {
                     continue;
                 }
-                let last_w = bt[g + 1..n].iter().all(|&b2| weight(rule, b2) == 0);
-                let e = if last_w { left } else { extra * w / class };
+                let last_w = w[g + 1..n].iter().all(|&w2| w2 == 0);
+                let e = if last_w { left } else { extra * wg / class };
                 out.extra[g] = e;
                 left -= e;
             }

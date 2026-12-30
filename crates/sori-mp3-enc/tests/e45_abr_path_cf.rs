@@ -22,7 +22,37 @@ mod sig22;
 use e09a::md5;
 use sig::{signal, Kind};
 use sig22::{attack, Attack};
-use sori_mp3_enc::lab::{encode_to_vec, EncoderConfig, RateMode};
+use sori_mp3_enc::lab::{EncoderConfig, RateMode};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
+
+/// Tasks E-89·E-90·E-91 (D-0469·D-0470·D-0471): the bytes pinned here are main's before C70
+/// became the CBR 256 / VBR V2 default, C71 the CBR 112 / 128 default and all3 the VBR V2
+/// default — the off paths (`no_hf21`, `no_rescue`, `no_v2_all3`; task E-93 (D-0475): and
+/// `no_hf_keep` for C74's V0·V2·V4 hold; task E-94b (D-0487): and `no_region_search`, the
+/// Huffman region search of every stream; task E-95 (D-0513): and `no_short_dl`, V2's
+/// SHORT-granule `ΔL`; task E-96 (D-0560): and `no_c320_qc`, CBR 320's QC bundle).
+fn pre89(mut c: EncoderConfig) -> EncoderConfig {
+    c.overrides.no_hf21 = true;
+    c.overrides.no_rescue = true;
+    c.overrides.no_v2_all3 = true;
+    c.overrides.no_hf_keep = true;
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    c
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sig {
@@ -149,7 +179,7 @@ fn vbr(fs: u32, ch: u8, quality: u8) -> EncoderConfig {
 }
 
 fn bytes_of(c: EncoderConfig, s: Sig) -> Vec<u8> {
-    encode_to_vec(c, &pcm(&c, s)).unwrap()
+    encode_to_vec(pre89(c), &pcm(&c, s)).unwrap()
 }
 
 /// ABR/CBR rows: 96/128/160/192 on 44.1 kHz stereo and mono and 48 kHz stereo, near-mono
@@ -223,7 +253,7 @@ fn e45_knobs_off_is_main() {
 
 #[cfg(feature = "experiments")]
 mod knobs {
-    use super::{abr, bytes_of, cbr, md5, rows, vbr, vbr_rows, Sig, MAIN_CBR, MAIN_VBR};
+    use super::{abr, bytes_of, cbr, md5, pre89, rows, vbr, vbr_rows, Sig, MAIN_CBR, MAIN_VBR};
     use sori_mp3_enc::lab::{keep_reset, AbrKnobs, EncoderConfig};
 
     /// T-137's w4 (`--abr-knobs 32:4:256:8`).
@@ -339,14 +369,14 @@ mod knobs {
                 Sig::Near => super::signal(super::Kind::NearMono, fs, nch, 4.0),
                 Sig::Cast => super::attack(super::Attack::Castanets, fs, nch, 4.0),
             };
-            let base = encode_to_vec(aiw4(fs, ch, kbps, true, (0, 0, 0, 0)), &x).unwrap();
+            let base = encode_to_vec(pre89(aiw4(fs, ch, kbps, true, (0, 0, 0, 0))), &x).unwrap();
             for arm in [
                 (keep_reset::ALL, 0, 0, 0),
                 (0, 16, 0, 0),
                 (0, 0, 2, 0),
                 (0, 0, 0, 25),
             ] {
-                let b = encode_to_vec(aiw4(fs, ch, kbps, true, arm), &x).unwrap();
+                let b = encode_to_vec(pre89(aiw4(fs, ch, kbps, true, arm)), &x).unwrap();
                 let d = decode_all(&b, DecoderOptions::default());
                 assert!(
                     d.audio_frames > 0,

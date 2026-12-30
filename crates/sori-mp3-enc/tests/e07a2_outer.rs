@@ -14,9 +14,20 @@
     clippy::semicolon_if_nothing_returned
 )]
 
-use sori_mp3_enc::lab::{
-    encode_to_vec, EncoderConfig, HullGg1, Outer, PsyModel, QuantSearch, ShortMask,
-};
+use sori_mp3_enc::lab::{EncoderConfig, HullGg1, Outer, PsyModel, QuantSearch, ShortMask};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
 
 /// E-06f (D-0172): `EncoderConfig::cbr` with the default before `MsRule` + α ½
 /// (`ms_stereo = LrOnly`, `quant_shape = Mask`) — the fingerprints here predate it.

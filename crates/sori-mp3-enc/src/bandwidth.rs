@@ -119,6 +119,459 @@ fn sfb_row_of(fs: u32) -> Option<usize> {
     })
 }
 
+/// S-79 (design 14 §2.4, C70): the sfb 21 noise target — the scalefactor-less band's mask
+/// held at or below its own energy times `ρ = 10^{−snr/10}`: `M₂₁ ← min(M₂₁, ρ·E₂₁)` (long
+/// sfb 21; short sfb 12 of each window when `short`). With the 09 §5.2 start gain (the
+/// coarsest coded band's step) the band is then no longer "inaudible, coded zero" whenever it
+/// carries energy, and its step takes part in the start gain like any band.
+///
+/// Task E-89 (D-0469, T-180): both builds — the default of CBR 256 and VBR V2
+/// (`crate::stream::HF21_DEFAULT`); every setting stays an experiment knob
+/// (`Encoder::set_hf21`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hf21 {
+    /// `ρ = 10^{−snr/10}` (from [`Hf21::new`]).
+    pub rho: f32,
+    /// Also short sfb 12.
+    pub short: bool,
+    /// The start-gain pull `L_max` (scalefactor units; 0 = mask only): a long granule whose
+    /// start gain is coarser than sfb 21's target step moves `gg0` finer by `g·L` and every
+    /// coded scalefactor down by `L` (09 §6.5.3's shift, other bands keep their steps).
+    pub pull: u8,
+}
+
+impl Hf21 {
+    /// `snr` dB 0…40 (`ρ` = `10^{−0.1}` multiplied `snr` times — no `pow`, deterministic);
+    /// `None` out of range.
+    pub fn new(snr: u8, short: bool, pull: u8) -> Option<Self> {
+        if snr > 40 || pull > 15 {
+            return None;
+        }
+        Some(Self {
+            rho: db_down(snr),
+            short,
+            pull,
+        })
+    }
+
+    /// The start-gain pull on a long granule's closed-form start (before the gain search):
+    /// `d = (gg0 − 210) − e*₂₁(min(M₂₁, ρ·E₂₁))`; if `d > 0`, `L = min(⌈d/g⌉, L_max, ⌊gg0/g⌋)`,
+    /// `gg0 ← gg0 − g·L`, `sf_b ← max(0, sf_b − L)` for the coded bands 0..=20. Whether it moved.
+    pub fn pull_init(
+        self,
+        an: &crate::rate::Analysed,
+        mask: &[f32],
+        init: &mut crate::rate::Init,
+    ) -> bool {
+        if self.pull == 0 || an.lay.is_short() || an.lay.bands() <= 21 || an.energy[21] <= 0.0 {
+            return false;
+        }
+        let t = mask[21].min(self.rho * an.energy[21]);
+        let e21 = crate::rate::e_star(an.sum_h[21], t);
+        let g = if init.scale { 4 } else { 2 };
+        let d = i32::from(init.gg0) - 210 - e21;
+        if d <= 0 {
+            return false;
+        }
+        let l = ((d + g - 1) / g)
+            .min(i32::from(self.pull))
+            .min(i32::from(init.gg0) / g);
+        if l <= 0 {
+            return false;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0..=255, 0..=15
+        {
+            init.gg0 = (i32::from(init.gg0) - g * l) as u8;
+            for b in 0..21 {
+                if !init.zero[b] {
+                    init.sf[b] = (i32::from(init.sf[b]) - l).max(0) as u8;
+                }
+            }
+        }
+        true
+    }
+
+    /// The mask with the sfb 21 (short sfb 12) target applied; `energy` and `mask` in the
+    /// layout's band order (long 0..=21, short `3·sfb + w`).
+    pub fn apply(self, short_block: bool, energy: &[f32], mask: &mut [f32]) {
+        let bands: &[usize] = if short_block {
+            if !self.short {
+                return;
+            }
+            &[36, 37, 38]
+        } else {
+            &[21]
+        };
+        for &b in bands {
+            if b < mask.len() && b < energy.len() && energy[b] > 0.0 {
+                mask[b] = mask[b].min(self.rho * energy[b]);
+            }
+        }
+    }
+}
+
+/// S-80 (design 14 §3.2.4, C71): the near-threshold rescue of the 12–16 kHz bands. A long
+/// band `b ∈ [lo, 20]` that its own mask would code zero (`E_b < M_b`) but whose energy is
+/// within `δ` dB of the mask (`E_b ≥ 10^{−δ/10}·M_b`) gets the mask `M_b ← 10^{−s/10}·E_b` —
+/// coded with a few ±1 lines instead of a hole. With `hold`, only when the same band of the
+/// same channel slot was coded in the previous granule (a hole in time, not a band that was
+/// off anyway).
+///
+/// Task E-90 (D-0470, T-181): both builds — the default of CBR 112 and 128
+/// (`crate::stream::RESCUE_DEFAULT`); every setting stays an experiment knob
+/// (`Encoder::set_rescue`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rescue {
+    /// The first rescued long sfb (`lo ≤ 20`).
+    pub lo: u8,
+    /// `10^{−δ/10}`.
+    pub near: f32,
+    /// `10^{−s/10}`.
+    pub rho: f32,
+    /// Only bands coded in the previous granule of the channel slot.
+    pub hold: bool,
+}
+
+/// S-82 (design 14 §2.4.2): guards of the C70 sfb 21 noise target and pull — no look-ahead,
+/// no PE (D-0030): the block decisions already made (`hold`), the band's own audibility
+/// (`near`), the previous granule's gain-search outcome (`afford`) and two ABR sample rules
+/// (`leq_raw`, `lam0_off`, design 17 §10.7 ★).
+///
+/// Task E-92 (D-0472, T-183): both builds — `near` δ 10 is part of CBR 192's C70 default
+/// (`crate::stream::HF21_DEFAULT`); every setting stays an experiment knob.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hf21Guard {
+    /// After a SHORT granule of a channel slot, no C70 pull on the next `hold` long granules of
+    /// that slot, nor on START/STOP granules (0 = off).
+    pub hold: u8,
+    /// `10^{−δ/10}`: C70 (target and pull) only where `E₂₁ ≥ 10^{−δ/10}·M₂₁` — sfb 21 within
+    /// `δ` dB of its own mask (`None` = off).
+    pub near: Option<f32>,
+    /// No pull when the previous long granule of the slot settled more than `afford` gain
+    /// steps above its unpulled start (the budget was binding) (`None` = off).
+    pub afford: Option<u8>,
+    /// ABR λ₀ sample `L_eq = 384·(gg − gg₀)` against the unpulled `gg₀`.
+    pub leq_raw: bool,
+    /// No pull in the ABR λ₀ CBR frames.
+    pub lam0_off: bool,
+    /// The sfb 21 target inside the VBR/ABR scale: `M₂₁ ← min(M₂₁, ρ·E₂₁)` before
+    /// `M' = 2^{L/1024}·M` (the target moves with `L` like every other band).
+    pub scaled: bool,
+}
+
+impl Hf21Guard {
+    /// `hold` 0…8, `near` `δ` 0…40 dB, `afford` 0…40; `None` out of range.
+    pub fn new(
+        hold: u8,
+        near: Option<u8>,
+        afford: Option<u8>,
+        leq_raw: bool,
+        lam0_off: bool,
+        scaled: bool,
+    ) -> Option<Self> {
+        if hold > 8 || near.is_some_and(|d| d > 40) || afford.is_some_and(|a| a > 40) {
+            return None;
+        }
+        Some(Self {
+            hold,
+            near: near.map(db_down),
+            afford,
+            leq_raw,
+            lam0_off,
+            scaled,
+        })
+    }
+}
+
+/// S-82 (design 14 §3.2.4.2): the reach of a C71-rescued band its scalefactor cannot make fine
+/// enough (`sf_b = SFMAX_b` and its step still coarser than its target by a unit or more).
+///
+/// Task E-92 (D-0472, T-183): both builds — `Pull(2)` is part of CBR 112's C71 default
+/// (`crate::stream::RESCUE_DEFAULT`); every setting stays an experiment knob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// `scalefac_scale = 1` for that granule: the other coded bands `sf ← ⌈sf/2⌉` (step the same
+    /// or finer), the blocked band `sf ← min(⌈need/4⌉, SFMAX)`.
+    Scale,
+    /// The global-gain share: `gg0 ← gg0 − g·L`, `L = min(⌈max deficit/g⌉, L_max, ⌊gg0/g⌋)`,
+    /// every other coded band `sf ← max(0, sf − L)` (step kept), the blocked bands keep
+    /// `SFMAX` (step `g·L` finer).
+    Pull(u8),
+}
+
+impl Reach {
+    /// The blocked rescued bands of a long granule (`rescued` = the bands C71 lowered, bit `b`):
+    /// `(b, deficit in gain steps)`, deficit = `(gg0 − 210 − e*_b) − g·sf_b ≥ g`, `sf_b = SFMAX_b`.
+    fn blocked(init: &crate::rate::Init, lay: &crate::rate::Layout, rescued: u32) -> [i32; 21] {
+        let g = if init.scale { 4 } else { 2 };
+        let mut d = [0i32; 21];
+        for (b, slot) in d.iter_mut().enumerate() {
+            if rescued & (1 << b) == 0 || init.zero[b] || init.sf[b] != lay.sfmax(b) {
+                continue;
+            }
+            let def = i32::from(init.gg0) - 210 - init.e_star[b] - g * i32::from(init.sf[b]);
+            if def >= g {
+                *slot = def;
+            }
+        }
+        d
+    }
+
+    /// Apply to a long granule's start; whether it changed.
+    #[allow(clippy::needless_range_loop)] // `b` indexes `init.sf`, `init.zero`, `d` and the layout
+    pub fn apply(
+        self,
+        init: &mut crate::rate::Init,
+        lay: &crate::rate::Layout,
+        rescued: u32,
+    ) -> bool {
+        if rescued == 0 || lay.is_short() {
+            return false;
+        }
+        let d = Self::blocked(init, lay, rescued);
+        let worst = d.iter().copied().max().unwrap_or(0);
+        if worst <= 0 {
+            return false;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0..=255, ≤ 15
+        match self {
+            Self::Scale => {
+                if init.scale {
+                    return false;
+                }
+                // S-109 C114: no scale 1 in a SHORT unit.
+                #[cfg(feature = "experiments")]
+                if lay.short_scale0 && lay.is_short() {
+                    return false;
+                }
+                init.scale = true;
+                for b in 0..lay.sf_bands().min(21) {
+                    if init.zero[b] {
+                        continue;
+                    }
+                    init.sf[b] = if d[b] > 0 {
+                        let need = (i32::from(init.gg0) - 210 - init.e_star[b]).max(0);
+                        ((need + 3) / 4).min(i32::from(lay.sfmax(b))) as u8
+                    } else {
+                        init.sf[b].div_ceil(2)
+                    };
+                }
+                true
+            }
+            Self::Pull(l_max) => {
+                let g = if init.scale { 4 } else { 2 };
+                let l = ((worst + g - 1) / g)
+                    .min(i32::from(l_max))
+                    .min(i32::from(init.gg0) / g);
+                if l <= 0 {
+                    return false;
+                }
+                init.gg0 = (i32::from(init.gg0) - g * l) as u8;
+                for b in 0..lay.sf_bands().min(21) {
+                    if !init.zero[b] && d[b] == 0 {
+                        init.sf[b] = (i32::from(init.sf[b]) - l).max(0) as u8;
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+/// S-83 (design 14 §3.2.5): the high-band hold of VBR long granules — a band of sfb `lo`…20
+/// (21 for the floor) the previous long granule of the channel slot coded stays on for at most
+/// `age` granules. State: the slot's own previous decisions only (P-12 §5 ③); no PE, no λ,
+/// no reservoir input (D-0030, D-0151 ②).
+///
+/// Task E-93 (D-0475, T-184 Ⓚ): both builds — `17:8:2:s:f` is VBR V0·V2·V4's default
+/// (`crate::stream::HF_KEEP_DEFAULT`); every setting stays an experiment knob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HfKeep {
+    /// First long sfb held (14…20).
+    pub lo: u8,
+    /// Granules a band may be held after its last unheld 'on' (1…8).
+    pub age: u8,
+    /// (A) the start: the held band's scalefactor so that its largest line quantises to 1.
+    pub start: bool,
+    /// (A) past `SFMAX`: the global-gain share, at most `pull` units (0 = none).
+    pub pull: u8,
+    /// (B) after quantisation: one ±1 at the band's largest line when the band came out all
+    /// zero and one value's energy stays at or under the band's (the band floor).
+    pub floor: bool,
+}
+
+impl HfKeep {
+    /// `lo` 14…20, `age` 1…8, `pull` 0…8, at least one of `start` / `floor`.
+    pub const fn is_valid(self) -> bool {
+        self.lo >= 14
+            && self.lo <= 20
+            && self.age >= 1
+            && self.age <= 8
+            && self.pull <= 8
+            && (self.start || self.floor)
+    }
+
+    /// (A) on a long granule's start: bands `b ∈ lo..=20` with `held` bit `b` whose largest
+    /// line would quantise to 0 at the start's step get `sf_b = ⌈(gg0 − 210 − e1_b)/g⌉`
+    /// (`e1_b` the coarsest exponent giving 1); past `SFMAX_b` the pull (`gg0 − g·L`, the other
+    /// coded bands `sf − L`, the blocked ones `SFMAX`). Returns the bands it kept on, or `None`
+    /// when the start is unchanged.
+    #[allow(clippy::needless_range_loop)] // `b` indexes sf, zero, need and the layout
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // ≤ 15, ≤ 255
+    pub fn apply_start(
+        self,
+        an: &crate::rate::Analysed,
+        init: &mut crate::rate::Init,
+        held: u32,
+    ) -> Option<u32> {
+        if !self.start || held == 0 || an.lay.is_short() {
+            return None;
+        }
+        let mut changed = false;
+        let g = if init.scale { 4 } else { 2 };
+        let mut need = [0i32; 21];
+        let mut kept = 0u32;
+        let mut deficit = 0i32;
+        for b in usize::from(self.lo)..=20 {
+            if held & (1 << b) == 0 {
+                continue;
+            }
+            let a_max = an.lay.band(b).map(|i| an.a[i]).fold(0.0f32, f32::max);
+            let Some(e1) = (a_max > 0.0)
+                .then(|| crate::holefill::e1_of(a_max))
+                .flatten()
+            else {
+                continue;
+            };
+            let base = i32::from(init.gg0) - 210;
+            if !init.zero[b] && base - g * i32::from(init.sf[b]) <= e1 {
+                continue; // its largest line already quantises to ≥ 1
+            }
+            let n = (base - e1 + g - 1).div_euclid(g).max(0);
+            let cap = i32::from(an.lay.sfmax(b));
+            if n <= cap {
+                init.sf[b] = n as u8;
+                init.zero[b] = false;
+                kept |= 1 << b;
+                changed = true;
+            } else if self.pull > 0 {
+                need[b] = n - cap;
+                deficit = deficit.max(n - cap);
+            }
+        }
+        if deficit > 0 {
+            let l = deficit
+                .min(i32::from(self.pull))
+                .min(i32::from(init.gg0) / g);
+            if l > 0 {
+                changed = true;
+                init.gg0 = (i32::from(init.gg0) - g * l) as u8;
+                for b in 0..an.lay.sf_bands().min(21) {
+                    if need[b] > 0 {
+                        init.sf[b] = an.lay.sfmax(b);
+                        init.zero[b] = false;
+                        if need[b] <= l {
+                            kept |= 1 << b;
+                        }
+                    } else if !init.zero[b] {
+                        init.sf[b] = (i32::from(init.sf[b]) - l).max(0) as u8;
+                    }
+                }
+            }
+        }
+        changed.then_some(kept)
+    }
+
+    /// (B) the lines of the band floor on a coded long granule: for `b ∈ lo..=21` with `held`
+    /// bit `b`, all zero in `ix`, the largest-`|x|` line `i` when one ±1 at the band's exponent
+    /// `e_b` keeps `2^{e_b/2} ≤ E_b`. Returns `(line, band)` pairs (band ascending).
+    pub fn floor_lines(
+        self,
+        an: &crate::rate::Analysed,
+        ix: &[i32; 576],
+        sfc: &crate::rate::Scalefac,
+        gg: i32,
+        held: u32,
+    ) -> alloc::vec::Vec<(usize, usize)> {
+        let mut v = alloc::vec::Vec::new();
+        if !self.floor || held == 0 || an.lay.is_short() {
+            return v;
+        }
+        for b in usize::from(self.lo)..=21.min(an.lay.bands() - 1) {
+            if held & (1 << b) == 0 || an.lay.band(b).any(|i| ix[i] != 0) {
+                continue;
+            }
+            let Some(i) = an
+                .lay
+                .band(b)
+                .max_by(|&p, &q| an.a[p].total_cmp(&an.a[q]).then(q.cmp(&p)))
+            else {
+                continue;
+            };
+            if an.a[i] <= 0.0 {
+                continue;
+            }
+            if pow2_half(sfc.exponent(gg, b)) <= f64::from(an.energy[b]) {
+                v.push((i, b));
+            }
+        }
+        v
+    }
+}
+
+/// `2^{e/2}` as `f64` (the energy of one ±1 at exponent `e`: `(2^{e/4})²`), exact for even
+/// `e`, `·√2` for odd.
+#[allow(clippy::cast_sign_loss)] // e/2 + 1023 > 0 for |e| < 2000
+fn pow2_half(e: i32) -> f64 {
+    let k = e.div_euclid(2);
+    let p = f64::from_bits(((k + 1023) as u64) << 52);
+    if e.rem_euclid(2) == 1 {
+        p * core::f64::consts::SQRT_2
+    } else {
+        p
+    }
+}
+
+fn db_down(db: u8) -> f32 {
+    let mut r = 1.0f32;
+    for _ in 0..db {
+        r *= 0.794_328_2;
+    }
+    r
+}
+
+impl Rescue {
+    /// `lo` 11…20, `δ` 0…30 dB, `s` 0…20 dB; `None` out of range.
+    pub fn new(lo: u8, delta: u8, snr: u8, hold: bool) -> Option<Self> {
+        if !(11..=20).contains(&lo) || delta > 30 || snr > 20 {
+            return None;
+        }
+        Some(Self {
+            lo,
+            near: db_down(delta),
+            rho: db_down(snr),
+            hold,
+        })
+    }
+
+    /// The mask of a long granule with the rescue applied; `prev[b − lo]` = band `b` coded in
+    /// the previous granule of this channel slot. The bands it rescued, as a bit set over `b`.
+    pub fn apply(self, energy: &[f32], mask: &mut [f32], prev: u32) -> u32 {
+        let mut hit = 0u32;
+        for b in usize::from(self.lo)..=20 {
+            if b >= mask.len() || b >= energy.len() {
+                break;
+            }
+            let (e, m) = (energy[b], mask[b]);
+            if e > 0.0 && e < m && e >= self.near * m && (!self.hold || prev & (1 << b) != 0) {
+                mask[b] = self.rho * e;
+                hit |= 1 << b;
+            }
+        }
+        hit
+    }
+}
+
 /// One row of the lowpass upper-limit table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LowpassRow {

@@ -198,6 +198,10 @@ impl AttackFlags {
             onset_gate: self.onset_gate,
             pre_gate_hf: self.hf().and_then(|h| pre_gate_of_db(h.db)),
             cover_stop: crate::EXPERIMENTS && self.cover_stop,
+            pre_gate_lone: None,
+            band_leg: None,
+            sub_leg: false,
+            sub_gate: None,
         }
     }
 }
@@ -257,6 +261,21 @@ pub struct Gates {
     pub pre_gate_hf: Option<f32>,
     /// C30 ① (11 §3.1): STOP-aware spill to the next block.
     pub cover_stop: bool,
+    /// S-85 (11 §2.6.12, C77): an attack the (b2) gate stops still passes when the channel's
+    /// last attack is more than `k` granules back (a lone attack over a busy floor), `None`
+    /// off. Honoured only with the `experiments` feature and (b2) on.
+    pub pre_gate_lone: Option<u8>,
+    /// S-99 C103 (14 §2.4.16): an attack also when at least `k` band groups rose over their
+    /// own quiet before (`crate::attack::AttackInfo::band_count`), whatever `z` and (b2)
+    /// say; `None` off. Honoured only with the `experiments` feature.
+    pub band_leg: Option<u8>,
+    /// S-122 C120 (11 §2.6.16): an attack also when the granule's own short-block energy rose
+    /// (`crate::attack::AttackInfo::sub_slot`), whatever `z` and (b2) say. Honoured only with
+    /// the `experiments` feature.
+    pub sub_leg: bool,
+    /// S-127 (11 §2.6.17): the C120 leg counts only when the granule's own (b2) ratio also
+    /// passes this linear threshold; `None` = C120 as is. Honoured only with `experiments`.
+    pub sub_gate: Option<f32>,
 }
 
 impl Gates {
@@ -269,7 +288,23 @@ impl Gates {
         onset_gate: OnsetGate::Off,
         pre_gate_hf: None,
         cover_stop: false,
+        pre_gate_lone: None,
+        band_leg: None,
+        sub_leg: false,
+        sub_gate: None,
     };
+}
+
+/// S-85 (design 11 §2.6.12): `10^(G/10)` for the lower (b2) thresholds C77 measures
+/// (3, 6, 9, 12 dB) next to the table's 15 and 20; `None` otherwise.
+pub fn pre_gate_low_of_db(db: u8) -> Option<f32> {
+    match db {
+        3 => Some(1.995_262_3),
+        6 => Some(3.981_071_7),
+        9 => Some(7.943_282),
+        12 => Some(15.848_932),
+        _ => pre_gate_of_db(db),
+    }
 }
 
 /// Which way an attack granule's score crossed 0 (design 11 §8 ⑬): `P1` the granule has an
@@ -393,6 +428,28 @@ pub trait BlockDecider {
     fn trace(&self) -> Option<&[[Trace; 2]]> {
         None
     }
+    /// S-115 C117 (design 11 §2.6.14): gate an onset at the onset itself (not the C116
+    /// anchor) when the previous block is already SHORT or the onset slot is `≥ late`
+    /// (18 = the tail test alone). No-op if unsupported. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    fn set_anchor_guard(&mut self, _late: u8) {}
+    /// S-116 C118 (design 11 §3.4): an attack whose onset slot is `≥ late` does not ask its
+    /// own block SHORT — block `b + 1` takes it through the usual spill. No-op if
+    /// unsupported. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    fn set_late_next(&mut self, _late: u8) {}
+    /// S-122 C120 (design 11 §2.6.16): turn the sub-block rise leg on. No-op if unsupported.
+    /// Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    fn set_sub_leg(&mut self) {}
+    /// S-127 (design 11 §2.6.17): the C120 leg also asks the granule's own (b2) ratio to pass
+    /// `lin`. No-op if unsupported. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    fn set_sub_gate(&mut self, _lin: f32) {}
+    /// S-127 (design 11 §2.6.17): the (b2) threshold as a linear ratio, any of 3…30 dB (the
+    /// config allows only 15 and 20). No-op if unsupported. Task E-97: both builds (CBR 320's
+    /// default 12 dB).
+    fn set_pre_gate(&mut self, _lin: f32) {}
 }
 
 /// `PE_ref` history of one channel and the score `z` (design 11 §2.4).
@@ -444,11 +501,19 @@ pub struct GreedyDecider {
     score: [Score; 2],
     /// `(att, on_j)` of the previous granule per channel.
     prev_att: [Option<u8>; 2],
+    /// Granules since the channel's last (gated) attack, saturating (S-85 C77).
+    since_att: [u8; 2],
     /// `type[b−1]`, not final yet.
     pending: Option<BlockType>,
     out: VecDeque<BlockType>,
     /// Channels taking part (1 or 2).
     channels: usize,
+    /// S-115 C117: the late-onset slot of the anchor guard, `None` off.
+    #[cfg(feature = "experiments")]
+    anchor_guard: Option<u8>,
+    /// S-116 C118: the late-onset slot from which an attack asks only the next block.
+    #[cfg(feature = "experiments")]
+    late_next: Option<u8>,
     /// Per granule and channel, when `Some` (measurements).
     pub trace: Option<Vec<[Trace; 2]>>,
 }
@@ -468,10 +533,30 @@ impl GreedyDecider {
             trace: None,
             score: [Score::new(), Score::new()],
             prev_att: [None; 2],
+            since_att: [u8::MAX; 2],
             pending: None,
             out: VecDeque::with_capacity(4),
             channels,
+            #[cfg(feature = "experiments")]
+            anchor_guard: None,
+            #[cfg(feature = "experiments")]
+            late_next: None,
         }
+    }
+
+    /// S-115 C117 (design 11 §2.6.14): the (b2) sums of `att` at its onset itself (dropping
+    /// the C116 anchor) when the previous block is already SHORT (the attack's tail) or the
+    /// onset sits at slot `≥ late` (block `b + 1` carries it; block `b` may be START).
+    #[cfg(feature = "experiments")]
+    fn anchor_guarded(&self, att: &AttackInfo) -> AttackInfo {
+        let mut a = *att;
+        if let (Some(late), Some(j)) = (self.anchor_guard, att.onset) {
+            if self.pending == Some(BlockType::Short) || j >= late {
+                [a.gate_post, a.gate_pre, a.gate_post_hf, a.gate_pre_hf] = att.onset_gate;
+                a.anchor = j;
+            }
+        }
+        a
     }
 
     /// `need[b]` of one channel (11 §3): `att[b] ∨ (att[b−1] ∧ on_j[b−1] ≥ J_PM)`; an
@@ -479,6 +564,10 @@ impl GreedyDecider {
     /// gate, then the (b2) gate when they are on (11 §2.6 order); `on_j` follows the gated
     /// `att`.
     fn need_of(&mut self, ch: usize, att: &AttackInfo, pe: f32) -> Trace {
+        #[cfg(feature = "experiments")]
+        let guarded = self.anchor_guarded(att);
+        #[cfg(feature = "experiments")]
+        let att = &guarded;
         let (z, z_base) = self.score[ch].z(att, pe, self.gates.alpha);
         let path = (z > 0.0).then(|| {
             if att.onset.is_some() {
@@ -498,16 +587,48 @@ impl GreedyDecider {
         };
         if let (true, Some(th)) = (is_att, self.gates.pre_gate) {
             // C29 (11 §2.6.10): full band OR high band.
+            // C77 (11 §2.6.12, S-85): OR a lone attack (no attack in the last `k` granules).
             is_att = att.pre_gate_passes(th)
                 || self
                     .gates
                     .pre_gate_hf
-                    .is_some_and(|t| att.pre_gate_hf_passes(t));
+                    .is_some_and(|t| att.pre_gate_hf_passes(t))
+                || (crate::EXPERIMENTS
+                    && self
+                        .gates
+                        .pre_gate_lone
+                        .is_some_and(|k| self.since_att[ch] > k));
         }
+        // C103 (14 §2.4.16, S-99): the band-rise leg, its slot standing in for the onset.
+        let mut band_on = false;
+        if crate::EXPERIMENTS && !is_att {
+            if let Some(k) = self.gates.band_leg {
+                band_on = att.band_count >= k;
+                is_att = band_on;
+            }
+        }
+        // C120 (11 §2.6.16, S-122): the sub-block rise leg, its slot standing in for the onset.
+        let mut sub_on = None;
+        if crate::EXPERIMENTS && !is_att && self.gates.sub_leg {
+            // S-127 (11 §2.6.17): and the granule's own (b2) ratio passes `sub_gate`.
+            sub_on = att
+                .sub_slot
+                .filter(|_| self.gates.sub_gate.is_none_or(|t| att.pre_gate_passes(t)));
+            is_att = sub_on.is_some();
+        }
+        self.since_att[ch] = if is_att {
+            0
+        } else {
+            self.since_att[ch].saturating_add(1)
+        };
         let prev = self.prev_att[ch];
         // An attack without an onset is stored as `u8::MAX`: it spills under both rules
         // (the old `J_PM` stand-in also passed `j ≥ J_PM`).
-        self.prev_att[ch] = is_att.then(|| att.onset.unwrap_or(u8::MAX));
+        self.prev_att[ch] = is_att.then_some(match (att.onset, band_on, sub_on) {
+            (Some(j), _, _) | (None, false, Some(j)) => j,
+            (None, true, _) => att.band_slot,
+            (None, false, None) => u8::MAX,
+        });
         // C30 ① (11 §3.1): after a SHORT block the next one is STOP or SHORT; a STOP's
         // first STOP_HEAD slots are zero, so only `j − STOP_HEAD` slots are pre-noise.
         // C34 (b) (11 §3.2, S-52): `attack_run_cap = 1` asks the onset in the last third.
@@ -518,11 +639,18 @@ impl GreedyDecider {
         } else {
             J_PM
         };
+        // C118 (11 §3.4, S-116): an onset at slot ≥ L lies past block b's last short window
+        // (slots ≤ 11) and in a START's zero tail — its own block is not asked; the spill
+        // above (`prev_att`, j ≥ J_PM) asks block b + 1.
+        #[cfg(feature = "experiments")]
+        let own = is_att && !matches!((self.late_next, att.onset), (Some(l), Some(j)) if j >= l);
+        #[cfg(not(feature = "experiments"))]
+        let own = is_att;
         Trace {
             info: *att,
             path,
             att: is_att,
-            need: is_att || prev.is_some_and(|j| j >= spill),
+            need: own || prev.is_some_and(|j| j >= spill),
             z,
         }
     }
@@ -606,6 +734,30 @@ impl BlockDecider for GreedyDecider {
 
     fn trace(&self) -> Option<&[[Trace; 2]]> {
         self.trace.as_deref()
+    }
+
+    #[cfg(feature = "experiments")]
+    fn set_anchor_guard(&mut self, late: u8) {
+        self.anchor_guard = Some(late);
+    }
+
+    #[cfg(feature = "experiments")]
+    fn set_sub_leg(&mut self) {
+        self.gates.sub_leg = true;
+    }
+
+    #[cfg(feature = "experiments")]
+    fn set_sub_gate(&mut self, lin: f32) {
+        self.gates.sub_gate = Some(lin);
+    }
+
+    fn set_pre_gate(&mut self, lin: f32) {
+        self.gates.pre_gate = Some(lin);
+    }
+
+    #[cfg(feature = "experiments")]
+    fn set_late_next(&mut self, late: u8) {
+        self.late_next = Some(late);
     }
 }
 

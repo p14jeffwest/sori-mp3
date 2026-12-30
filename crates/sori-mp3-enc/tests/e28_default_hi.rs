@@ -26,11 +26,41 @@ use sori_mp3_core::{FrameIter, InfoTag};
 use sori_mp3_dec::stream::{decode_all, DecoderOptions, Trim};
 use sori_mp3_enc::{
     lab::{
-        encode_to_vec, EncoderConfig, GainMsStats, InfoTagMode, Preset, RateMode, RateSelect,
-        RateTable, StereoMode,
+        EncoderConfig, GainMsStats, InfoTagMode, Preset, RateMode, RateSelect, RateTable,
+        StereoMode,
     },
     EncodeError, Encoder,
 };
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
+
+/// Tasks E-89·E-90·E-91 (D-0469·D-0470·D-0471): the bytes pinned here are main's before C70
+/// became the CBR 256 / VBR V2 default, C71 the CBR 112 / 128 default and all3 the VBR V2
+/// default — the off paths (`no_hf21`, `no_rescue`, `no_v2_all3`; task E-93 (D-0475): and
+/// `no_hf_keep` for C74's V0·V2·V4 hold; task E-94b (D-0487): and `no_region_search`, the
+/// Huffman region search of every stream; task E-95 (D-0513): and `no_short_dl`, V2's
+/// SHORT-granule `ΔL`; task E-96 (D-0560): and `no_c320_qc`, CBR 320's QC bundle).
+fn pre89(mut c: EncoderConfig) -> EncoderConfig {
+    c.overrides.no_hf21 = true;
+    c.overrides.no_rescue = true;
+    c.overrides.no_v2_all3 = true;
+    c.overrides.no_hf_keep = true;
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    c
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sig {
@@ -529,7 +559,7 @@ fn pcm(c: &EncoderConfig, s: Sig) -> Vec<f32> {
 }
 
 fn enc(c: EncoderConfig, s: Sig) -> Result<Vec<u8>, EncodeError> {
-    encode_to_vec(c, &pcm(&c, s))
+    encode_to_vec(pre89(c), &pcm(&c, s))
 }
 
 fn md5_of(c: EncoderConfig, s: Sig) -> String {
@@ -763,7 +793,7 @@ fn explicit_values_take_precedence() {
     want.overrides.gg_shift = 4;
     want.overrides.ath_shape = sori_mp3_enc::lab::AthShape::HfCap(10);
     assert_eq!(enc(c, WIDE), enc(want, WIDE));
-    let mut e = Encoder::new(c).unwrap();
+    let mut e = Encoder::new(pre89(c)).unwrap();
     e.push(&pcm(&c, WIDE)).unwrap();
     e.flush().unwrap();
     assert_eq!(e.stats().gain_ms, GainMsStats::default());
@@ -794,14 +824,14 @@ fn explicit_values_take_precedence() {
 fn gain_ms_side_metric() {
     for kbps in [160, 192] {
         let c = seg(44_100, kbps);
-        let mut e = Encoder::new(c).unwrap();
+        let mut e = Encoder::new(pre89(c)).unwrap();
         e.push(&pcm(&c, WIDE)).unwrap();
         e.flush().unwrap();
         let st = e.stats();
         assert!(st.gain_ms.granules > 0, "{kbps}: {st:?}");
         assert_eq!(st.gain_ms.granules, 2 * st.ms_frames, "{kbps}");
         let c = off(c);
-        let mut e = Encoder::new(c).unwrap();
+        let mut e = Encoder::new(pre89(c)).unwrap();
         e.push(&pcm(&c, WIDE)).unwrap();
         e.flush().unwrap();
         assert_eq!(e.stats().gain_ms, GainMsStats::default(), "{kbps} Off");
@@ -817,7 +847,7 @@ fn gapless_length() {
             let c = seg(fs, kbps);
             let x = pcm(&c, CAST);
             let n = (x.len() / 2) as u64;
-            let mp3 = encode_to_vec(c, &x).unwrap();
+            let mp3 = encode_to_vec(pre89(c), &x).unwrap();
             let d = decode_all(
                 &mp3,
                 DecoderOptions {
@@ -846,10 +876,14 @@ fn deterministic_across_push_chunks() {
             let mut c = seg(fs, kbps);
             c.info_tag = InfoTagMode::None;
             let x = pcm(&c, s);
-            let whole = encode_to_vec(c, &x).unwrap();
-            assert_eq!(whole, encode_to_vec(c, &x).unwrap(), "{kbps}: two runs");
+            let whole = encode_to_vec(pre89(c), &x).unwrap();
+            assert_eq!(
+                whole,
+                encode_to_vec(pre89(c), &x).unwrap(),
+                "{kbps}: two runs"
+            );
             for chunk in [1usize, 577, 8195] {
-                let mut e = Encoder::new(c).unwrap();
+                let mut e = Encoder::new(pre89(c)).unwrap();
                 let mut out = Vec::new();
                 for part in x.chunks(2 * chunk) {
                     e.push(part).unwrap();

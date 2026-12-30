@@ -13,9 +13,32 @@
 )]
 
 use sori_mp3_enc::{
-    lab::{encode_to_vec, EncoderConfig, InfoTagMode},
+    lab::{EncoderConfig, InfoTagMode},
     Encoder,
 };
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
+
+/// Task E-94b (D-0487): `Encoder::new` on this file's off path (as its `encode_to_vec`).
+fn encoder_new(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+) -> Result<Encoder, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    Encoder::new(c)
+}
 
 /// FNV-1a 64.
 fn fnv(data: &[u8]) -> u64 {
@@ -177,7 +200,7 @@ mod experiments {
     }
 
     fn refused(c: EncoderConfig) -> Option<Feature> {
-        match Encoder::new(c) {
+        match encoder_new(c) {
             Err(EncodeError::Unsupported(f)) => Some(f),
             Err(e) => panic!("{e:?}"),
             Ok(_) => None,
@@ -188,7 +211,7 @@ mod experiments {
     fn encode_chunked(cfg: EncoderConfig, pcm: &[f32], chunk: usize) -> Vec<u8> {
         let mut cfg = cfg;
         cfg.info_tag = InfoTagMode::Placeholder; // as `encode_to_vec`
-        let mut enc = Encoder::new(cfg).unwrap();
+        let mut enc = encoder_new(cfg).unwrap();
         let mut out = Vec::new();
         for c in pcm.chunks(chunk) {
             enc.push(c).unwrap();

@@ -28,12 +28,42 @@ use sori_mp3_dec::stream::{decode_all, DecoderOptions, Trim};
 // E-51: the tables before E-51 (the off path `no_vbr_t155`; `e51_vbr_t155` checks the new ones).
 use sori_mp3_enc::{
     lab::{
-        encode_to_vec, EncoderConfig, Feature, InfoTagMode, Preset, RateMode, L_V_E43, L_V_E47,
-        L_V_E50 as L_V, R_NOM,
+        EncoderConfig, Feature, InfoTagMode, Preset, RateMode, L_V_E43, L_V_E47, L_V_E50 as L_V,
+        R_NOM,
     },
     EncodeError, Encoder,
 };
 use std::process::Command;
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
+
+/// Tasks E-89·E-90·E-91 (D-0469·D-0470·D-0471): the bytes pinned here are main's before C70
+/// became the CBR 256 / VBR V2 default, C71 the CBR 112 / 128 default and all3 the VBR V2
+/// default — the off paths (`no_hf21`, `no_rescue`, `no_v2_all3`; task E-93 (D-0475): and
+/// `no_hf_keep` for C74's V0·V2·V4 hold; task E-94b (D-0487): and `no_region_search`, the
+/// Huffman region search of every stream; task E-95 (D-0513): and `no_short_dl`, V2's
+/// SHORT-granule `ΔL`; task E-96 (D-0560): and `no_c320_qc`, CBR 320's QC bundle).
+fn pre89(mut c: EncoderConfig) -> EncoderConfig {
+    c.overrides.no_hf21 = true;
+    c.overrides.no_rescue = true;
+    c.overrides.no_v2_all3 = true;
+    c.overrides.no_hf_keep = true;
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    c
+}
 
 const SECS: f32 = 3.0;
 
@@ -177,7 +207,7 @@ fn e11c_vbr_bytes_are_main_with_t103_l() {
             c.overrides.no_v7_seg96 = true;
             // E-52 (C52): V1's row is the off path's (`no_vbr_v1_gk`).
             c.overrides.no_vbr_v1_gk = true;
-            let mp3 = encode_to_vec(c, &pcm(k, 44_100, 2)).unwrap();
+            let mp3 = encode_to_vec(pre89(c), &pcm(k, 44_100, 2)).unwrap();
             assert_eq!(md5(&mp3), VBR_T103[usize::from(v)][j], "V{v} signal {k}");
         }
     }
@@ -192,7 +222,7 @@ fn dump_vbr() {
     for v in 0..=9u8 {
         let row: Vec<String> = VBR_SIGNALS
             .iter()
-            .map(|&k| md5(&encode_to_vec(vbr(44_100, 2, v), &pcm(k, 44_100, 2)).unwrap()))
+            .map(|&k| md5(&encode_to_vec(pre89(vbr(44_100, 2, v)), &pcm(k, 44_100, 2)).unwrap()))
             .collect();
         println!("V{v} {row:?}");
     }
@@ -206,7 +236,7 @@ fn e11c_tag_toc_gapless() {
     for k in [64u16, 96, 128, 192] {
         for kind in 0..3u8 {
             let x = pcm(kind, 44_100, 2);
-            let mp3 = encode_to_vec(abr(44_100, 2, k), &x).unwrap();
+            let mp3 = encode_to_vec(pre89(abr(44_100, 2, k)), &x).unwrap();
             let tag = InfoTag::parse(&mp3).expect("tag");
             assert_eq!(tag.kind, InfoKind::Xing, "{k} {kind}");
             assert_eq!(tag.quality, None, "ABR has no quality");
@@ -266,7 +296,7 @@ fn e11c_ffmpeg_and_our_decoder() {
     for k in [64u16, 96, 128, 192] {
         for kind in 0..3u8 {
             let x = pcm(kind, 44_100, 2);
-            let mp3 = encode_to_vec(abr(44_100, 2, k), &x).unwrap();
+            let mp3 = encode_to_vec(pre89(abr(44_100, 2, k)), &x).unwrap();
             let path = dir.join(format!("e11c_{k}_{kind}_{}.mp3", std::process::id()));
             std::fs::write(&path, &mp3).unwrap();
             let out = Command::new("ffmpeg")
@@ -305,11 +335,11 @@ fn e11c_ffmpeg_and_our_decoder() {
 fn e11c_deterministic_chunks() {
     for k in [96u16, 128] {
         let x = pcm(1, 44_100, 2);
-        let want = encode_to_vec(abr(44_100, 2, k), &x).unwrap();
+        let want = encode_to_vec(pre89(abr(44_100, 2, k)), &x).unwrap();
         for chunk in [1usize, 577, 8195] {
             let mut c = abr(44_100, 2, k);
             c.info_tag = InfoTagMode::Placeholder;
-            let mut e = Encoder::new(c).unwrap();
+            let mut e = Encoder::new(pre89(c)).unwrap();
             let mut out = Vec::new();
             for p in x.chunks(chunk * 2) {
                 e.push(p).unwrap();
@@ -330,7 +360,7 @@ fn e11c_deterministic_chunks() {
 /// fast preset and the exact tag are outside the path (`Unsupported(Abr)`).
 #[test]
 fn e11c_refusals() {
-    let err = |c: EncoderConfig| Encoder::new(c).err();
+    let err = |c: EncoderConfig| Encoder::new(pre89(c)).err();
     let v1 = sori_mp3_core::Version::Mpeg1;
     for (fs, nch, k) in [(44_100u32, 2u8, 320u16), (44_100, 1, 31), (44_100, 1, 400)] {
         assert_eq!(
@@ -367,7 +397,7 @@ fn e11c_refusals() {
 #[test]
 fn e11c_off_table_target() {
     let x = sig::signal(Kind::Wide, 44_100, 2, 8.0);
-    let mut e = Encoder::new(abr(44_100, 2, 100)).unwrap();
+    let mut e = Encoder::new(pre89(abr(44_100, 2, 100))).unwrap();
     e.push(&x).unwrap();
     e.flush().unwrap();
     let st = e.stats();

@@ -28,6 +28,8 @@ fn sig(secs: usize, seed: u64) -> Vec<f32> {
 
 fn run(q: u8, pcm: &[f32], g: Option<GkTilt>, h: u16) -> Vec<u8> {
     let mut c = EncoderConfig::cbr(44_100, 2, 128);
+    // Task E-91: V2's all3 is a later default — these ES tests measure on the off path.
+    c.overrides.no_v2_all3 = true;
     c.mode = RateMode::Vbr { quality: q };
     c.info_tag = InfoTagMode::None;
     // E-83: the bundle is built on V4 without its default (the S-77 base, as measured).

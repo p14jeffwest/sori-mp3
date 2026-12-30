@@ -156,7 +156,6 @@ pub trait OuterLayer {
     /// End of input.
     fn finish(&mut self);
     /// The greedy block decider inside, if any (tests: traces).
-    #[cfg(test)]
     fn decider_mut(&mut self) -> Option<&mut (dyn BlockDecider + Send + 'static)>;
 }
 
@@ -191,7 +190,6 @@ impl Blocks {
         self.0.as_mut().and_then(BlockDecider::pop)
     }
 
-    #[cfg(test)]
     fn decider(&mut self) -> Option<&mut (dyn BlockDecider + Send + 'static)> {
         self.0
             .as_mut()
@@ -237,7 +235,6 @@ impl OuterLayer for DrawOuter {
 
     fn finish(&mut self) {}
 
-    #[cfg(test)]
     fn decider_mut(&mut self) -> Option<&mut (dyn BlockDecider + Send + 'static)> {
         self.blocks.decider()
     }
@@ -410,7 +407,6 @@ impl OuterLayer for FastOuter {
 
     fn finish(&mut self) {}
 
-    #[cfg(test)]
     fn decider_mut(&mut self) -> Option<&mut (dyn BlockDecider + Send + 'static)> {
         self.blocks.decider()
     }

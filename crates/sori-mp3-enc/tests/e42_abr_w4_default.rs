@@ -20,7 +20,20 @@ mod sig22;
 use e09a::md5;
 use sig::{signal, Kind};
 use sig22::{attack, Attack};
-use sori_mp3_enc::lab::{encode_to_vec, EncoderConfig, RateMode};
+use sori_mp3_enc::lab::{EncoderConfig, RateMode};
+
+/// Task E-94b (D-0487): the bytes pinned here predate the Huffman region search (on by
+/// default since E-94b) and V2's SHORT-granule `ΔL` (E-95) — every encode of this file takes
+/// their off paths (`no_region_search`, `no_short_dl`; `e94b_tests`·`e95_tests` pin the new bytes).
+fn encode_to_vec(
+    mut c: sori_mp3_enc::lab::EncoderConfig,
+    pcm: &[f32],
+) -> Result<Vec<u8>, sori_mp3_enc::EncodeError> {
+    c.overrides.no_region_search = true;
+    c.overrides.no_short_dl = true;
+    c.overrides.no_c320_qc = true;
+    sori_mp3_enc::lab::encode_to_vec(c, pcm)
+}
 
 /// main's ABR bytes (E-39's table), in [`rows`] order.
 const MAIN: [&str; 24] = [

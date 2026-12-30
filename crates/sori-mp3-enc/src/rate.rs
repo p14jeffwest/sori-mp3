@@ -98,6 +98,25 @@ pub struct Layout {
     pub block: BlockType,
     /// `subblock_gain` per window (short blocks; 0 otherwise).
     pub sbg: [u8; 3],
+    /// Task E-94 (R-57 ②): the gain search prices a long granule that misses its budget with
+    /// the region search ([`crate::huffman::refine_regions`]); `false` = the fixed rule
+    /// (design 08 §5.3).
+    pub region_search: bool,
+    /// S-109 C114 (design 11 §7.3.1): a SHORT unit keeps `scalefac_scale = 0` — the
+    /// closed-form start is re-expressed with `g = 2` and no later step picks scale 1.
+    pub short_scale0: bool,
+    /// S-109 round 2 (C114 `keep:T`): with [`Self::short_scale0`], a closed-form start at
+    /// scale 1 whose re-expression would clip `T` or more bands at `SFMAX` keeps scale 1
+    /// (0 = never: C114 as is).
+    pub short_scale0_keep: u8,
+    /// S-114 C114 guard (design 11 §7.3.1): with [`Self::short_scale0`], a closed-form
+    /// start at scale 1 whose re-expression would fall short of its scalefactors by at most
+    /// `G` scale-0 steps (`0 < max_b (2·sf_b − SFMAX_b) ≤ G`) keeps scale 1 (0 = off).
+    pub short_scale0_guard: u8,
+    /// S-111 W1 (design 11 §7.2.2): a SHORT unit's windows before the attack edge window
+    /// take no scalefactor raise — a bit mask of the windows (bit `w`), set with the window
+    /// gains of [`edge_gains`]; 0 = no edge (every window as in 11 §7.2).
+    pub pre_edge: u8,
     n: usize,
     edge: [u16; MAX_BANDS + 1],
 }
@@ -134,6 +153,11 @@ impl Layout {
             row,
             block,
             sbg,
+            region_search: false,
+            short_scale0: false,
+            short_scale0_keep: 0,
+            short_scale0_guard: 0,
+            pre_edge: 0,
             n,
             edge,
         }
@@ -218,6 +242,66 @@ pub fn subblock_gains(xr: &[f32; 576]) -> [u8; 3] {
     })
 }
 
+/// S-111 W1 (design 11 §7.2.2, R-65 §5): the attack edge window of a SHORT granule — the
+/// first window `w ≥ 1` whose energy (as in [`subblock_gains`]) is more than `e_db` dB above
+/// window `w − 1`'s — and the window gains with the windows before it set to 0 (they keep
+/// 11 §7.2's gains from the edge on). S-113 G1 (design 11 §7.2.3, R-66 §3): with a depth
+/// `d_db > 0`, a window before the edge is zeroed only when its energy is more than `d_db`
+/// dB below the granule's largest window (a hit's real leading edge keeps its gains).
+/// Returns `(sbg, mask)` — bit `w` set for each zeroed window; 0 when none (the gains of
+/// 11 §7.2 unchanged). Only the granule's own window energies are read (no other granule,
+/// no hangover). Task E-96: both builds (CBR 320's default).
+pub fn edge_gains(xr: &[f32; 576], e_db: u8, d_db: u8) -> ([u8; 3], u8) {
+    let mut sbg = subblock_gains(xr);
+    let mut e = [0.0f32; 3];
+    for (w, ew) in e.iter_mut().enumerate() {
+        for sb in 0..32 {
+            for j in 0..6 {
+                let v = xr[18 * sb + 6 * w + j];
+                *ew += v * v;
+            }
+        }
+    }
+    // 10^(x/10) without libm: x is an integer number of dB.
+    let pow = |x: u8| {
+        let mut r = 1.0f32;
+        for _ in 0..x {
+            r *= 1.258_925_4; // 10^(1/10)
+        }
+        r
+    };
+    let r = pow(e_db);
+    let edge = (1..3).find(|&w| e[w] > r * e[w - 1]).unwrap_or(0);
+    let emax = e[0].max(e[1]).max(e[2]);
+    let rd = pow(d_db);
+    let mut mask = 0u8;
+    for w in 0..edge {
+        if d_db == 0 || e[w] * rd < emax {
+            sbg[w] = 0;
+            mask |= 1 << w;
+        }
+    }
+    (sbg, mask)
+}
+
+/// S-111 W1: the closed-form start of a SHORT unit with an attack edge (`lay.pre_edge > 0`)
+/// keeps `sf = 0` in the zeroed windows before the edge (band `3s + w`, bit `w` of
+/// `pre_edge`) — no scalefactor raise for the near-silent windows. Returns whether the start
+/// changed.
+pub fn edge_sf(lay: &Layout, init: &mut Init) -> bool {
+    if lay.pre_edge == 0 || !lay.is_short() {
+        return false;
+    }
+    let mut changed = false;
+    for b in 0..lay.sf_bands() {
+        if lay.pre_edge & (1 << (b % 3)) != 0 && init.sf[b] != 0 {
+            init.sf[b] = 0;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// C30 ② `subblock_gain` from the noise targets (design 11 §7.2.1, S-50): per window `w`,
 /// `ē_w = max e*_{b,w}` over the window's bands with energy (its coarsest allowed step),
 /// `sbg_w = clamp(⌊(max_w ē_w − ē_w)/8⌋, 0, 7)` — the window whose target is coarsest takes
@@ -245,6 +329,50 @@ pub fn subblock_gains_target(an: &Analysed, mask: &[f32; MAX_BANDS]) -> [u8; 3] 
             k
         })
     })
+}
+
+/// S-109 C114 (design 11 §7.3.1): a SHORT unit's closed-form start that chose
+/// `scalefac_scale = 1` re-expressed with `g = 2` — `sf_b ← min(2·sf_b, SFMAX_b)` (a band
+/// that would need more keeps `SFMAX_b`, i.e. a coarser step, as any scale-0 coder must).
+/// `gg0` is unchanged. Other units and scale-0 starts are left as they are; with
+/// `short_scale0_keep = T > 0` a start whose re-expression would clip `T` or more bands keeps
+/// scale 1. Returns whether the start changed.
+pub fn short_scale0(lay: &Layout, init: &mut Init) -> bool {
+    if !lay.short_scale0 || !lay.is_short() || !init.scale {
+        return false;
+    }
+    // Round 2 (`keep:T`): a start that needs scale 1's range (T or more bands would clip)
+    // keeps it; only the optional scale-1 choices of the later steps stay barred.
+    let t = lay.short_scale0_keep;
+    if t > 0 {
+        let clipped = (0..lay.sf_bands())
+            .filter(|&b| 2 * u16::from(init.sf[b]) > u16::from(lay.sfmax(b)))
+            .count();
+        if clipped >= usize::from(t) {
+            return false;
+        }
+    }
+    // S-114 guard: a start that fits scale 1 but would be clipped by a few steps at scale 0
+    // (the precision C114 would lose there is real, not a saturated range) keeps scale 1.
+    let g = lay.short_scale0_guard;
+    if g > 0 {
+        let short = (0..lay.sf_bands())
+            .map(|b| (2 * i16::from(init.sf[b]) - i16::from(lay.sfmax(b))).max(0))
+            .max()
+            .unwrap_or(0);
+        if short > 0 && short <= i16::from(g) {
+            return false;
+        }
+    }
+    init.scale = false;
+    for b in 0..lay.sf_bands() {
+        let v = (2 * u16::from(init.sf[b])).min(u16::from(lay.sfmax(b)));
+        #[allow(clippy::cast_possible_truncation)] // ≤ 15
+        {
+            init.sf[b] = v as u8;
+        }
+    }
+    true
 }
 
 /// C30 ②b (design 11 §7.2.1, S-50 ES rounds 2–3): `sbg_w += boost` for the windows before
@@ -1218,7 +1346,9 @@ pub fn band_floor(an: &Analysed, mask: &[f32], init: &mut Init, f: BandFloor, k:
                 .any(|i| quant(an.a[i], st).is_some_and(|q| q > 0)),
         )
     };
-    if f.scale && !init.scale {
+    // S-109 C114 (task E-96: both builds): no scale 1 in a SHORT unit that keeps scale 0.
+    let scale_ok = !(lay.short_scale0 && lay.is_short());
+    if f.scale && !init.scale && scale_ok {
         let more = BandFloor::bands()
             .any(|b| cand[b].is_some_and(|d| !keeps(b, d, 2).1 && keeps(b, d, 4).1));
         if more {
@@ -1718,6 +1848,146 @@ pub fn quantize(an: &Analysed, gg: i32, sfc: &Scalefac, _row: usize, ix: &mut [i
     true
 }
 
+/// S-130 (09 §2.3.2): [`quantize`] with the boundaries of `mode` ([`crate::quant::quant_with`]).
+#[cfg(feature = "experiments")]
+#[allow(clippy::cast_possible_wrap)] // magnitude ≤ 8206
+pub fn quantize_with(
+    an: &Analysed,
+    gg: i32,
+    sfc: &Scalefac,
+    ix: &mut [i32; 576],
+    mode: u8,
+) -> bool {
+    let lay = &an.lay;
+    for b in 0..lay.bands() {
+        let st = step34(sfc.exponent(gg, b));
+        for i in lay.band(b) {
+            let Some(q) = crate::quant::quant_with(an.a[i], st, mode) else {
+                return false;
+            };
+            ix[i] = if an.x[i] < 0.0 { -(q as i32) } else { q as i32 };
+        }
+    }
+    true
+}
+
+/// S-101 C104 (14 §2.4.18): the smallest exponent `e` at which band `b`'s largest line
+/// quantises within 8206 (`None` for a band without energy).
+#[cfg(feature = "experiments")]
+fn ovf_exponent(an: &Analysed, b: usize) -> Option<i32> {
+    let amax = an.lay.band(b).map(|i| an.a[i]).fold(0.0f32, f32::max);
+    if amax.is_nan() || amax <= 0.0 || !amax.is_finite() {
+        return None;
+    }
+    let (mut lo, mut hi) = (-400i32, 400i32);
+    if quant(amax, step34(lo)).is_some() {
+        return Some(lo);
+    }
+    // smallest e with `quant(amax, step34(e))` within range (monotone: larger e is coarser)
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if quant(amax, step34(mid)).is_some() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Some(hi)
+}
+
+/// S-101 C104 (14 §2.4.18): the shape headroom of a SHORT granule's scalefactors — once,
+/// before the gain search. The quantiser range sets a floor under `global_gain`: band `b`
+/// overflows below `gg_b = e_ovf_b + (gg − e_b)` (its exponent's offset: `210 + 8·sbg_w +
+/// g·sf_b`). The flat floor is `gg_flat = max_b (e_ovf_b + 210)` (no scalefactors, no
+/// subblock gain). A band whose own floor lies more than `h` steps above `gg_flat` has its
+/// scalefactor lowered just enough (not below 0); `subblock_gain` and `scalefac_scale` stay.
+/// Inputs: the lines' magnitudes and the scalefactors only (no PE, no mask, no budget).
+/// `None` when no band needs lowering.
+#[cfg(feature = "experiments")]
+pub fn short_headroom(an: &Analysed, sfc: &Scalefac, h: i32) -> Option<Scalefac> {
+    if !sfc.short {
+        return None;
+    }
+    let g = if sfc.scale { 4 } else { 2 };
+    let n = an.lay.bands().min(36);
+    let mut eo = [None; 36];
+    let mut flat = i32::MIN;
+    for (b, e) in eo.iter_mut().enumerate().take(n) {
+        *e = ovf_exponent(an, b);
+        if let Some(v) = *e {
+            flat = flat.max(v + 210);
+        }
+    }
+    if flat == i32::MIN {
+        return None;
+    }
+    let mut sf = sfc.sf;
+    let mut changed = false;
+    for (b, e) in eo.iter().enumerate().take(n) {
+        let Some(v) = *e else { continue };
+        let floor = v + (0 - sfc.exponent(0, b));
+        let excess = floor - (flat + h);
+        if excess > 0 && sf[b] > 0 {
+            let cut = (excess + g - 1) / g;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0 ≤ … ≤ sf
+            let to = (i32::from(sf[b]) - cut).max(0) as u8;
+            if to != sf[b] {
+                sf[b] = to;
+                changed = true;
+            }
+        }
+    }
+    changed.then(|| represent_short(&sf, sfc.scale, sfc.sbg))
+}
+
+/// S-102 C106 (14 §2.4.19): [`short_headroom`] for a long (NORMAL, START or STOP) granule —
+/// once, before the gain search. The effective scalefactor of band `b` is `sf_b + pretab_b`
+/// (with `preflag`); band 21 has none. A band whose quantiser-range floor lies more than `h`
+/// steps above the flat floor `max_b (e_ovf_b + 210)` has its effective scalefactor lowered
+/// just enough (not below 0), and the result is represented afresh ([`represent`]: `preflag`
+/// chosen again, `scfsi` 0). MPEG-1 only. Inputs: the lines' magnitudes and the scalefactors
+/// only (no PE, no mask, no budget). `None` when no band needs lowering.
+#[cfg(feature = "experiments")]
+pub fn long_headroom(an: &Analysed, sfc: &Scalefac, h: i32) -> Option<Scalefac> {
+    if sfc.short || sfc.compress > 15 {
+        return None;
+    }
+    let g = if sfc.scale { 4 } else { 2 };
+    let n = an.lay.bands().min(BANDS + 1);
+    let mut eo = [None; BANDS + 1];
+    let mut flat = i32::MIN;
+    for (b, e) in eo.iter_mut().enumerate().take(n) {
+        *e = ovf_exponent(an, b);
+        if let Some(v) = *e {
+            flat = flat.max(v + 210);
+        }
+    }
+    if flat == i32::MIN {
+        return None;
+    }
+    let mut eff = [0u8; MAX_BANDS];
+    for (b, v) in eff.iter_mut().enumerate().take(BANDS) {
+        let pre = if sfc.preflag { PRETAB[b] } else { 0 };
+        *v = sfc.sf[b] + pre;
+    }
+    let mut changed = false;
+    for (b, e) in eo.iter().enumerate().take(n.min(BANDS)) {
+        let Some(v) = *e else { continue };
+        let floor = v + (0 - sfc.exponent(0, b));
+        let excess = floor - (flat + h);
+        if excess > 0 && eff[b] > 0 {
+            let cut = (excess + g - 1) / g;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0 ≤ … ≤ eff
+            let to = (i32::from(eff[b]) - cut).max(0) as u8;
+            if to != eff[b] {
+                eff[b] = to;
+                changed = true;
+            }
+        }
+    }
+    changed.then(|| represent(&eff, sfc.scale))
+}
+
 /// Reconstruction error of long band `b` (09 §2.5): `Σ (|x_i| − POW43[|ix_i|]·GAIN[e_b])²`,
 /// `f32`, lines ascending — the decoder's requantisation bit for bit (D-0029).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1824,8 +2094,22 @@ impl<'a> Prober<'a> {
         }
         self.count += 1;
         let r = if quantize(self.an, gg, self.sfc, self.row, &mut self.ix) {
-            huffman::plan_block(&self.ix, self.row, self.an.lay.block)
-                .map(|p| (p, self.sfc.part2 + p.bits))
+            huffman::plan_block(&self.ix, self.row, self.an.lay.block).map(|p| {
+                // Task E-94: the region search only where the fixed rule misses the budget by
+                // at most 1/64 of its bits — the near misses that decide the step (a fit stays a
+                // fit with fewer bits; the fitted plan is searched at the end, and what it frees
+                // reaches the next granules through the reservoir).
+                let p = if self.an.lay.region_search
+                    && p.block == BlockType::Normal
+                    && self.sfc.part2 + p.bits > self.budget
+                    && self.sfc.part2 + p.bits - self.budget <= p.bits / 64
+                {
+                    huffman::refine_regions(&self.ix, self.row, p)
+                } else {
+                    p
+                };
+                (p, self.sfc.part2 + p.bits)
+            })
         } else {
             None
         };

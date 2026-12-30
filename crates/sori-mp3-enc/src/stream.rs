@@ -489,6 +489,12 @@ pub struct Overrides {
     #[cfg(feature = "experiments")]
     #[doc(hidden)]
     pub band_floor: Option<crate::BandFloor>,
+    /// Tasks E-94·E-94b (R-57 ②, D-0484, D-0487, D-0266 ② form): every stream's long
+    /// granules take the Huffman region split of fewest bits of the 128 (the same values,
+    /// fewer bits — `crate::huffman::refine_regions`); `true` keeps design 08 §5.3's fixed
+    /// rule (the bytes of main before E-94b). Default `false`; both builds, not an experiment
+    /// value.
+    pub no_region_search: bool,
     /// S-56 (design 16 §1.3.1): a bound on how far `tonality = pred_mdct` loosens the mid
     /// band (partitions centred in 600–3500 Hz) against the base tonality — `None` (the
     /// default) or `Some(PmCap::TbFloor(δ×10 ∈ {1, 2}))` / `Some(PmCap::NoiseCap(κ dB ∈ {1,
@@ -820,6 +826,40 @@ pub struct Overrides {
     /// base `L` [`crate::vbr::GK_V4_L_PRIME`]. Default `false`; both builds, not an experiment
     /// value. No effect on other steps, ABR, CBR or LSF streams.
     pub no_vbr_v4_gk: bool,
+    /// Task E-89 (C70, D-0469, D-0266 ② form): CBR 256 and VBR V2 keep main's bytes before
+    /// E-89 instead of their default sfb 21 noise target and start-gain pull
+    /// (`HF21_DEFAULT`). Default `false`; both builds, not an experiment value. No effect on
+    /// other rates, steps, ABR or LSF streams.
+    pub no_hf21: bool,
+    /// Task E-90 (C71, D-0470, D-0266 ② form): CBR 112 and 128 keep main's bytes before E-90
+    /// instead of their default near-threshold rescue of sfb 17–20 (`RESCUE_DEFAULT`).
+    /// Default `false`; both builds, not an experiment value. No effect on other rates, VBR,
+    /// ABR or LSF streams.
+    pub no_rescue: bool,
+    /// Task E-91 (D-0471, D-0266 ② form): VBR V2 keeps main's bytes before E-91 instead of its
+    /// default all3 bundle (`v2_all3_engaged`: one-pass G-k [`crate::vbr::GK_V2`] at
+    /// `L′` [`crate::vbr::GK_V2_L_PRIME`], the C72 reservoir hold [`crate::vbr::V2_HOLD`] and
+    /// the C71 rescue of `RESCUE_DEFAULT`'s values). Default `false`; both builds, not an
+    /// experiment value. No effect on other steps, CBR, ABR or LSF streams (V2's C70 of
+    /// `HF21_DEFAULT` has its own switch).
+    pub no_v2_all3: bool,
+    /// Task E-93 (C74, D-0475, D-0266 ② form): VBR V0, V2 and V4 keep main's bytes before
+    /// E-93 instead of their default high-band hold (`HF_KEEP_DEFAULT`). Default `false`;
+    /// both builds, not an experiment value. No effect on other steps, CBR, ABR or LSF streams.
+    pub no_hf_keep: bool,
+    /// Task E-95 (C102, D-0513, D-0266 ② form): VBR V2 keeps main's bytes before E-95 instead
+    /// of its default SHORT-granule noise target (`V2_SHORT_DL`). Default `false`; both
+    /// builds, not an experiment value. No effect on other steps, CBR, ABR or LSF streams.
+    pub no_short_dl: bool,
+    /// Task E-96 (QC, D-0560, D-0266 ② form): CBR 320 keeps main's bytes before E-96 instead
+    /// of its default attack and high-band bundle (`C320_QC`). Default `false`; both builds,
+    /// not an experiment value. No effect on other rates, VBR, ABR, mono or LSF streams.
+    pub no_c320_qc: bool,
+    /// Task E-97 (`s40`, D-0633, D-0266 ② form): CBR 320 keeps main's bytes before E-97 (the
+    /// `C320_QC` default alone) instead of its bit-split and band bundle (`C320_S40`).
+    /// Default `false`; both builds, not an experiment value. [`Self::no_c320_qc`] turns it off
+    /// too (the bytes before E-96). No effect on other rates, VBR, ABR, mono or LSF streams.
+    pub no_c320_s40: bool,
     /// Task E-60 (C66 N50, D-0359, D-0266 ② form): the V1 G-k first pass codes the whole item
     /// and the second replays its small model tape (E-59, the bytes of main before E-60)
     /// instead of the light first pass ([`crate::GK_V1_LIGHT_F`] % of the item in segments of
@@ -1593,6 +1633,7 @@ impl Overrides {
         overflow_guard: None,
         #[cfg(feature = "experiments")]
         band_floor: None,
+        no_region_search: false,
         pm_cap: None,
         #[cfg(feature = "experiments")]
         pm_gate: None,
@@ -1669,6 +1710,13 @@ impl Overrides {
         no_cbr_ms_corr: false,
         no_vbr_v1_gk: false,
         no_vbr_v4_gk: false,
+        no_hf21: false,
+        no_rescue: false,
+        no_v2_all3: false,
+        no_hf_keep: false,
+        no_short_dl: false,
+        no_c320_qc: false,
+        no_c320_s40: false,
         no_v1_light: false,
         no_v1_short_guard: false,
         #[cfg(feature = "experiments")]
@@ -2920,6 +2968,12 @@ impl EncoderConfig {
                 }
             }
         }
+        // Task E-97 (S-131): CBR 320 `s40`'s band at the stream rate (an explicit cut wins).
+        if let Ok(fs) = self.stream_sample_rate() {
+            if let Some(f) = c320_s40_lowpass(self, fs) {
+                c.lowpass_hz = Some(f);
+            }
+        }
         // E-73: the caller left the M/S decision to the table (`CBR_MS_CORR`'s condition).
         let ms_filled = self.overrides.ms_stereo == Overrides::DEFAULT.ms_stereo;
         c.validate_filled(experiment, ms_filled)
@@ -3317,6 +3371,8 @@ impl EncoderConfig {
             return Err(EncodeError::Unsupported(Feature::AttackGateRange));
         }
         cfg.attack = attack;
+        // Tasks E-94·E-94b: the Huffman region search (every stream; values unchanged).
+        cfg.region_search = !self.overrides.no_region_search;
         self.outer_flags(&mut cfg)?;
         // Design 12 §6: joint stereo in every frame of the M/S branches (the Info frame
         // copies this header's mode).
@@ -3790,6 +3846,46 @@ pub struct EncoderStats {
     #[cfg(feature = "experiments")]
     #[doc(hidden)]
     pub vbr_gk_att: (u64, u64),
+    /// S-79 (14 §2.4): long granules the sfb 21 start-gain pull moved (0 without
+    /// `Encoder::set_hf21`). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub hf21_pulls: u64,
+    /// S-80 (14 §3.2.4, measurement only): the sfb 17–20 hole census `[active, coded,
+    /// zero_init, zero_capped, zero_gain]` (zeros without `Encoder::set_hole_census`).
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub hole_census: [u64; 5],
+    /// S-83 (14 §3.2.5, measurement only): the long sfb 17–21 on/off census, per band
+    /// `[active, coded, zero_init, zero_capped, zero_gain, on→off, off→on, zero_init near]`
+    /// (zeros without `Encoder::set_flip_census`).
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub flip_census: [[u64; 8]; 5],
+    /// S-83 (14 §3.2.5): the hold — bands kept by the start, granules pulled, floor lines
+    /// (zeros off). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub keep_hits: [u64; 3],
+    /// S-80 (14 §3.2.4, C71): band·granule slots the near-threshold rescue lowered (0 off).
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub rescue_hits: u64,
+    /// S-82 (14 §2.4.2·§3.2.4.2): C70 pulls skipped by `hold`, `near`, `afford`, `lam0_off`,
+    /// and the reach applications (zeros off). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub hf21_skips: [u64; 5],
+    /// S-87 (14 §2.4.5, C78): granules whose C70 target and pull the attack window left out
+    /// (0 off). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub hf21_att_skips: u64,
+    /// S-90 (C81): units whose gain the mask-target floor raised, and the bits that freed
+    /// (`(0, 0)` off). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub eff_floor: (u64, u64),
     /// S-68 (17 §10.12.2): the kbps floor guard — bits the C44 loop took off (1/16 bit), the
     /// frames' coded bits, frames, long units capped (all 0 without
     /// `Encoder::set_vbr_kbps_floor`). Only with the `experiments` feature.
@@ -3805,6 +3901,11 @@ pub struct EncoderStats {
     /// VBR frames coded in the capped branch of design 17 §10.5 (the largest index plus the
     /// reservoir did not hold the noise target; the CBR gain search coded them); 0 for CBR.
     pub vbr_capped: u64,
+    /// S-81 (17 §10.23): Σ `main_data_begin` of the VBR frames (bytes). Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub vbr_mdb_sum: u64,
     /// Mean bitrate of the audio frames coded so far, bit/s (VBR and ABR; 0 for CBR — its
     /// rate is the setting).
     pub file_bps: u32,
@@ -3876,6 +3977,13 @@ pub struct Encoder {
 
     /// Reservoir `R` (bytes of slots after the last main data, design 10 §4.1).
     reservoir: usize,
+    /// S-81 (design 17 §10.23, C72): the VBR reservoir hold (`None` off). Task E-91: both
+    /// builds — VBR V2's default ([`crate::vbr::V2_HOLD`]) or the experiment `set_vbr_hold`.
+    /// `pub(crate)` for the task E-92 test (P-12 §5 ⑤: C72 changes only the frame lengths).
+    pub(crate) vbr_hold: Option<crate::vbr::ReservoirHold>,
+    /// S-81: Σ `main_data_begin` over the VBR frames (bytes), for the mean level.
+    #[cfg(feature = "experiments")]
+    mdb_sum: u64,
     /// Slot bytes of all audio frames so far.
     slot_total: u64,
     /// Bytes of the pending frames, concatenated.
@@ -3982,9 +4090,14 @@ impl Encoder {
         // Task E-83 (T-177 Ⓖ): VBR V4's bundle — the base `L′` before the frame coder reads
         // the configuration's scale.
         let v4 = gk_v4_engaged(&cfg, &c);
+        // Task E-91 (T-182 Ⓥ2): VBR V2's all3 bundle — its base `L′` likewise.
+        let v2 = v2_all3_engaged(&cfg, &c);
         let mut c = c;
         if v4 {
             c.vbr_l_item = Some(crate::vbr::GK_V4_L_PRIME);
+        }
+        if v2 {
+            c.vbr_l_item = Some(crate::vbr::GK_V2_L_PRIME);
         }
         let lim = limits_of(&c);
         let spf = c.samples_per_frame();
@@ -4008,6 +4121,9 @@ impl Encoder {
             frames: 0,
             flushed: false,
             reservoir: 0,
+            vbr_hold: None,
+            #[cfg(feature = "experiments")]
+            mdb_sum: 0,
             slot_total: 0,
             pend: Vec::with_capacity(lim.max_pending_bytes),
             pend_frames: VecDeque::with_capacity(pending_frames_max(&c) + 1),
@@ -4051,6 +4167,85 @@ impl Encoder {
         if v4 {
             enc.coder.vbr_gk_tilt = Some(crate::vbr::GK_V4);
             enc.look = Some(Look::new(&cfg));
+        }
+        // Task E-89 (C70, T-180): CBR 256's and VBR V2's sfb 21 default.
+        // Task E-92 (T-183 Ⓖ192): CBR 192's row also carries the S-82 `near` guard.
+        if let Some((h, g)) = hf21_default(&cfg, &c) {
+            enc.coder.hf21 = Some(h);
+            enc.coder.hf21_guard = g;
+        }
+        // Task E-90 (C71, T-181): CBR 112's and 128's near-threshold rescue default; task E-92
+        // (T-183 Ⓡ112): CBR 112's also the S-82 reach.
+        if let Some((r, reach)) = rescue_default(&cfg, &c) {
+            enc.coder.rescue = Some(r);
+            enc.coder.reach = reach;
+        }
+        // Task E-93 (C74, T-184 Ⓚ): VBR V0's, V2's and V4's high-band hold.
+        enc.coder.hf_keep = hf_keep_default(&cfg, &c);
+        // Task E-95 (C102, T-192 Ⓒv): VBR V2's SHORT-granule noise target `ΔL`.
+        if v2_short_dl_engaged(&cfg, &c) {
+            enc.coder.am_dl = V2_SHORT_DL;
+        }
+        // Task E-96 (QC, T-194/T-195): CBR 320's attack and high-band bundle.
+        if c320_qc_engaged(&cfg, &c) {
+            let q = C320_QC;
+            enc.coder.s111_edge = Some(q.edge_db);
+            enc.coder.s113_depth = q.edge_depth_db;
+            enc.coder.s109_scale0 = true;
+            enc.coder.s114_guard = q.scale0_guard;
+            for d in &mut enc.coder.detector {
+                d.set_gate_back(q.gate_back);
+            }
+            enc.coder.s98 = Some((q.s_delta, q.s_share));
+            // `:r` — the S (and M) preparations made once (the same bytes).
+            enc.coder.s105_reuse = true;
+            enc.coder.s105_guard = Some(q.lr_guard);
+            enc.coder.s107_cap = Some(q.move_cap);
+        }
+        // Task E-97 (`s40`, T-207): CBR 320's bit-split bundle on top of QC — the S-123 ⓑ cut
+        // with the S-125 rest, M/S without the `ρ` conditions, the (b2) gate at 12 dB, the C112
+        // change draw and the S-132 side-energy split (C98 off, as its setter does). The band
+        // (`C320_S40.lowpass_hz`) is filled into the configuration ([`c320_s40_lowpass`]).
+        if c320_s40_engaged(&cfg, &c) {
+            let s = C320_S40;
+            enc.coder.s123 = Some((
+                true,
+                crate::s123::Margins {
+                    lo: s.gg_lo,
+                    hi: s.gg_hi,
+                    keep_scale: false,
+                },
+            ));
+            enc.coder.s125_rest = Some(s.gg_rest_db);
+            enc.coder.ms_rho = crate::stereo::RhoRule {
+                on: None,
+                off: None,
+            };
+            if let Some(d) = enc.coder.decider_mut() {
+                d.set_pre_gate(crate::attack::libm_free_db(s.b2_gate_db));
+            }
+            enc.coder.s108 = Some(crate::encoder::S108Need {
+                usual: 0,
+                cap: s.draw_cap,
+                keep: s.draw_keep,
+                refill: s.draw_refill,
+                repay: s.draw_repay,
+                rise: Some(crate::encoder::RiseTable {
+                    edges: s.rise_edges,
+                    bits: s.rise_bits,
+                }),
+            });
+            enc.coder.s132 = Some(s.side_split);
+            enc.coder.s98 = None;
+        }
+        // Task E-91 (T-182 Ⓥ2): VBR V2's all3 — one-pass G-k, the C72 hold, C71 (the CBR rows'
+        // values; C70 stays [`HF21_DEFAULT`]'s).
+        if v2 {
+            enc.coder.vbr_gk_tilt = Some(crate::vbr::GK_V2);
+            enc.vbr_hold = Some(crate::vbr::V2_HOLD);
+            // The rescue values only (V2 takes no reach — T-182 Ⓥ2 had none).
+            let (_, lo, delta, snr, hold, _) = RESCUE_DEFAULT[0];
+            enc.coder.rescue = crate::bandwidth::Rescue::new(lo, delta, snr, hold);
         }
         #[cfg(feature = "resample")]
         {
@@ -4334,6 +4529,21 @@ impl Encoder {
         self.tag.as_deref()
     }
 
+    /// S-81 (design 17 §10.23, C72): the VBR reservoir hold — each frame takes the smallest
+    /// index that leaves at least `min(level, q + fill)` reservoir bytes, else the plain index.
+    /// Call before the first [`Self::push`] on a VBR stream with a valid hold, else
+    /// [`Feature::VbrRef`]. Only with `experiments`. Task E-91: replaces VBR V2's default
+    /// ([`crate::vbr::V2_HOLD`]).
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_vbr_hold(&mut self, h: crate::vbr::ReservoirHold) -> Result<(), EncodeError> {
+        if self.cfg.vbr.is_none() || self.cfg.abr.is_some() || !h.is_valid() || self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::VbrRef));
+        }
+        self.vbr_hold = Some(h);
+        Ok(())
+    }
+
     /// S-67 (design 17 §10.19, C61): tilt this VBR stream's `L` by the item's own rate (G-k
     /// in one pass, or its two-pass form). Call before the first [`Self::push`]; VBR only (not
     /// ABR) and a valid tilt, else [`Feature::VbrRef`]. Kept out of [`Overrides`] so the
@@ -4383,6 +4593,47 @@ impl Encoder {
         self.coder.ms_guard = 0;
         self.coder.ms_diffuse = None;
         Ok(())
+    }
+
+    /// S-126 (design 12 §3.2.5): the `ρ` thresholds of the level ① rule — squared, `None`
+    /// drops that side's `ρ` condition. Call before the first [`Self::push`], else
+    /// [`Feature::MsCorr`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_ms_rho(&mut self, on: Option<f64>, off: Option<f64>) -> Result<(), EncodeError> {
+        if self.pushed()
+            || on.is_some_and(|t| !(0.0..=1.0).contains(&t))
+            || off.is_some_and(|t| !(0.0..=1.0).contains(&t))
+        {
+            return Err(EncodeError::Unsupported(Feature::MsCorr));
+        }
+        self.coder.ms_rho = crate::stereo::RhoRule { on, off };
+        Ok(())
+    }
+
+    /// S-126: record per MPEG-1 stereo frame the mode before it, the coded mode and both
+    /// granules' [`crate::stereo::GranuleStats`]. Call before the first [`Self::push`], else
+    /// [`Feature::MsCorr`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_ms_stats_trace(&mut self) -> Result<(), EncodeError> {
+        if self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::MsCorr));
+        }
+        self.coder.ms_stats_trace = Some(Vec::new());
+        Ok(())
+    }
+
+    /// S-126: the recorded frames, emptying the trace. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn take_ms_stats_trace(&mut self) -> Vec<(bool, bool, [crate::stereo::GranuleStats; 2])> {
+        self.coder
+            .ms_stats_trace
+            .as_mut()
+            .map(core::mem::take)
+            .unwrap_or_default()
     }
 
     /// S-71: record every stereo frame's [`crate::stereo::GranuleCorr`] (the ES trace of
@@ -4554,6 +4805,1479 @@ impl Encoder {
         Ok(())
     }
 
+    /// S-79 (design 14 §2.4, C70): the sfb 21 noise target `M₂₁ ← min(M₂₁, 10^{−snr/10}·E₂₁)`
+    /// (and short sfb 12 when `short`), `snr` 0…40 dB, and the start-gain pull `pull` 0…15
+    /// (scalefactor units, 0 = none). Call before the first [`Self::push`] on
+    /// an MPEG-1 stream with the gain search, else [`Feature::BandFloor`]. Only with
+    /// `experiments`. Task E-89: replaces the CBR 256 / VBR V2 default ([`HF21_DEFAULT`]).
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_hf21(&mut self, snr: u8, short: bool, pull: u8) -> Result<(), EncodeError> {
+        let h = crate::bandwidth::Hf21::new(snr, short, pull);
+        match h {
+            Some(h) if !self.pushed() && !self.cfg.header.version.is_lsf() => {
+                self.coder.hf21 = Some(h);
+                Ok(())
+            }
+            _ => Err(EncodeError::Unsupported(Feature::BandFloor)),
+        }
+    }
+
+    /// S-80 (design 14 §3.2.4, C71): the near-threshold rescue of long sfb `lo`…20 — a band
+    /// its mask would code zero but within `delta` dB of it gets `M_b = 10^{−snr/10}·E_b`
+    /// (with `hold`, only if coded in the previous granule of the channel slot). Call before the
+    /// first [`Self::push`] on an MPEG-1 stream, else [`Feature::BandFloor`]. Only with
+    /// `experiments`. Task E-90: replaces the CBR 112 / 128 default ([`RESCUE_DEFAULT`]).
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_rescue(
+        &mut self,
+        lo: u8,
+        delta: u8,
+        snr: u8,
+        hold: bool,
+    ) -> Result<(), EncodeError> {
+        match crate::bandwidth::Rescue::new(lo, delta, snr, hold) {
+            Some(r) if !self.pushed() && !self.cfg.header.version.is_lsf() => {
+                self.coder.rescue = Some(r);
+                Ok(())
+            }
+            _ => Err(EncodeError::Unsupported(Feature::BandFloor)),
+        }
+    }
+
+    /// S-82 (design 14 §2.4.2): the C70 guards — `hold` 0…8 long granules after a SHORT granule
+    /// (and START/STOP) without the pull, `near` `δ` 0…40 dB (C70 only where sfb 21 is within
+    /// `δ` of its mask), `afford` 0…40 gain steps (no pull after a binding granule), and the ABR
+    /// λ₀ rules `leq_raw` / `lam0_off`. Call before the first [`Self::push`] on an MPEG-1
+    /// stream, else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_hf21_guard(&mut self, g: crate::bandwidth::Hf21Guard) -> Result<(), EncodeError> {
+        if self.pushed() || self.cfg.header.version.is_lsf() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.hf21_guard = Some(g);
+        Ok(())
+    }
+
+    /// S-87 (design 14 §2.4.6, C79): SHORT and START/STOP granules take the lowpass of `hz`
+    /// (design 14 §2.1 rounding, `Cutoff::from_hz`) instead of the stream's; NORM granules keep
+    /// the stream's cut. Call before the first [`Self::push`] on an MPEG-1 stream, else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_attack_cut(&mut self, hz: u32) -> Result<(), EncodeError> {
+        let c = crate::bandwidth::Cutoff::from_hz(self.cfg.header.sample_rate_hz(), hz);
+        if c.is_none() || self.pushed() || self.cfg.header.version.is_lsf() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.att_cut = c;
+        Ok(())
+    }
+
+    /// S-90 (design 13 §13, C80–C82): high-rate coding-efficiency knobs, all PE-free —
+    /// `zero_s_to_m` an M unit takes the shares of its frame's all-zero S units (C80);
+    /// `floor_delta` a unit is not coded finer than its mask target `gg0 − δ` (C81, the bits
+    /// left carry on); `draw_tenths` the reservoir draw from `⌊θ/10·Q_max⌋` (C82, 1…7; 10 §4.4
+    /// is 8). MPEG-1 CBR/ABR gain path only; call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_efficiency(
+        &mut self,
+        zero_s_to_m: bool,
+        floor_delta: Option<u8>,
+        draw_tenths: Option<u8>,
+    ) -> Result<(), EncodeError> {
+        if self.pushed()
+            || self.cfg.header.version.is_lsf()
+            || floor_delta.is_some_and(|d| d > 60)
+            || draw_tenths.is_some_and(|t| !(1..=7).contains(&t))
+        {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.eff = (zero_s_to_m, floor_delta, draw_tenths);
+        Ok(())
+    }
+
+    /// S-91 (design 13 §14, C83·C84): `share_floor` the S2 share floor `φ/8` (1…8) — a unit of
+    /// a weighted M/S split gets at least `⌊φ/8⌋` of its 09 §4 equal share (C83);
+    /// `granule_local` the weighted split moves bits between one granule's M and S units only
+    /// (C83);
+    /// `hull_eighths` the hull-cost reservoir draw gain `κ/8` (1…16) — the frame's budget
+    /// follows its demand counted once against the running mean, within the reservoir (C84).
+    /// MPEG-1 CBR gain path only; call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_split_guard(
+        &mut self,
+        granule_local: bool,
+        share_floor: Option<u8>,
+        hull_eighths: Option<u8>,
+    ) -> Result<(), EncodeError> {
+        if self.pushed()
+            || self.cfg.header.version.is_lsf()
+            || share_floor.is_some_and(|p| !(1..=8).contains(&p))
+            || hull_eighths.is_some_and(|k| !(1..=16).contains(&k))
+        {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s91 = (share_floor, hull_eighths, granule_local);
+        Ok(())
+    }
+
+    /// S-95 (design 14 §2.4.12, D-0497): the C87 level guards — `norm_only` C89 W only in
+    /// all-NORM frames; `cap` C90 no unit above `ψ/8` of the frame's mean count (9…32);
+    /// `warm` C91 the common-margin search warm-started from the last frame (same result,
+    /// fewer counts). MPEG-1 only; call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_w_guard(
+        &mut self,
+        norm_only: bool,
+        cap: Option<u8>,
+        warm: bool,
+    ) -> Result<(), EncodeError> {
+        if self.pushed()
+            || self.cfg.header.version.is_lsf()
+            || cap.is_some_and(|c| !(9..=32).contains(&c))
+        {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s95 = (norm_only, cap, warm);
+        Ok(())
+    }
+
+    /// S-96 (design 14 §2.4.13, D-0499): C92 the onset draw — under the 10 §4.8 SHORT draw
+    /// rule a SHORT granule that opens a run (the granule before it not SHORT) weighs `head`
+    /// eighths of a SHORT granule in the class, cap and targeted split, one that continues it
+    /// `tail` (0…16 each; 8 / 8 = the rule). Block types only (no PE). No effect where the rule
+    /// is not on. Call before the first [`Self::push`], else [`Feature::ShortDrawRule`]. Only
+    /// with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_onset_draw(&mut self, head: u8, tail: u8) -> Result<(), EncodeError> {
+        if self.pushed() || head > 16 || tail > 16 {
+            return Err(EncodeError::Unsupported(Feature::ShortDrawRule));
+        }
+        self.coder.s96_onset = Some((head, tail));
+        Ok(())
+    }
+
+    /// D-0502 (design 14 §2.4.13, C96): the attack reservoir rule at any CBR rate — the frame
+    /// after a near-silent frame (it used at most `S/8` of its slots) draws under the 10 §4.8
+    /// rule as if its NORMAL/START granules weighed `silence` eighths of a SHORT granule
+    /// (1…16; with C92 [`Self::set_onset_draw`] it makes the rule's rate-free form: every
+    /// amount is a share of `S` or of the reservoir). Needs a `Rule` draw (the 128·192
+    /// segments' default, or `Overrides::short_reservoir_draw` at any CBR rate); call before
+    /// the first [`Self::push`], else [`Feature::ShortDrawRule`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_silence_draw(&mut self, silence: u8) -> Result<(), EncodeError> {
+        if self.pushed() || !(1..=16).contains(&silence) {
+            return Err(EncodeError::Unsupported(Feature::ShortDrawRule));
+        }
+        self.coder.s96_silence = silence;
+        Ok(())
+    }
+
+    /// D-0502 C96: the C92 head weight only for a late run head — a SHORT granule whose last
+    /// window holds at least 7/8 of its energy (its own MDCT, all channels; the attack sits at
+    /// the granule's end). Other heads weigh 8. Call before the first [`Self::push`], else
+    /// [`Feature::ShortDrawRule`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_onset_late(&mut self) -> Result<(), EncodeError> {
+        if self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::ShortDrawRule));
+        }
+        self.coder.s96_late = true;
+        Ok(())
+    }
+
+    /// S-97 (design 14 §2.4.14, D-0503): C97 the decision granule draw of a CBR stream — a
+    /// unit whose first quantisation leaves at least `d` (1…22) bands with noise above its mask
+    /// is fitted once more with an extra from the frame's water, `rho/8` (1…8) of the reservoir
+    /// above `⌊floor/10·Q_max⌋` (`floor` 0…8), at most `cap/8` (1…32) of the frame's mean unit
+    /// share. The unit's own quantisation and the reservoir level only (no PE, no loop). CBR
+    /// only; call before the first [`Self::push`], else [`Feature::ShortDrawRule`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_decision_draw(
+        &mut self,
+        d: u8,
+        rho: u8,
+        floor: u8,
+        cap: u8,
+    ) -> Result<(), EncodeError> {
+        if self.pushed()
+            || self.cfg.vbr.is_some()
+            || self.cfg.abr.is_some()
+            || !(1..=22).contains(&d)
+            || !(1..=8).contains(&rho)
+            || floor > 8
+            || !(1..=32).contains(&cap)
+        {
+            return Err(EncodeError::Unsupported(Feature::ShortDrawRule));
+        }
+        self.coder.s97 = Some((d, rho, floor, cap));
+        Ok(())
+    }
+
+    /// S-97 (design 14 §2.4.14): C98 S → M — in a long M/S granule the S unit's surplus over
+    /// the bits it needs `delta` gain steps (0…40, 1.5 dB each) under its own mask moves to the
+    /// M unit (`share/8` of it, `share` 1…8). The M unit's finer gain reaches sfb 21 (16–20 kHz,
+    /// no scalefactor). Signals and masks only (no PE). Call before the first
+    /// [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_s_to_m21(&mut self, delta: u8, share: u8) -> Result<(), EncodeError> {
+        if self.pushed() || delta > 40 || !(1..=8).contains(&share) {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s98 = Some((delta, share));
+        Ok(())
+    }
+
+    /// S-105 (design 14 §2.4.22): C98's need count ([`Self::set_s_to_m21`]) reads the plan's
+    /// analysis of the S unit and keeps its preparation for that unit's own fit — the same
+    /// bytes, less work. Call before the first [`Self::push`], else [`Feature::BandFloor`].
+    /// Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_c98_reuse(&mut self, on: bool) -> Result<(), EncodeError> {
+        if self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s105_reuse = on;
+        Ok(())
+    }
+
+    /// S-105 ② (design 14 §2.4.22, measurement only): keep one row per coded unit — `granule
+    /// ch budget used s_est need surplus global_gain gg0_m gg0_s` (read with [`Self::c98_census`]). Call
+    /// before the first [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_c98_census(&mut self) -> Result<(), EncodeError> {
+        if self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s105_census = Some(alloc::vec::Vec::new());
+        Ok(())
+    }
+
+    /// S-105 ②: the rows of [`Self::set_c98_census`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn c98_census(&self) -> Option<&[[u32; 10]]> {
+        self.coder.s105_census.as_deref()
+    }
+
+    /// S-105 (design 14 §2.4.22): C107 the L/R-noise guard of C98 ([`Self::set_s_to_m21`]) —
+    /// no S → M move in a granule whose S unit's mask-level gain is not at least `k` (1…40)
+    /// steps finer than the M unit's. Own granule's masks only (no PE). Call before the first
+    /// [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_c98_guard(&mut self, k: u8) -> Result<(), EncodeError> {
+        if self.pushed() || !(1..=40).contains(&k) {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s105_guard = Some(k);
+        Ok(())
+    }
+
+    /// S-130 (나) (design 14 §2.4.29): C107 off — the default guard of CBR 320 cleared, so
+    /// C98 moves in every long M/S granule whose S leaves a surplus. Call before the first
+    /// [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn clear_c98_guard(&mut self) -> Result<(), EncodeError> {
+        if self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s105_guard = None;
+        Ok(())
+    }
+
+    /// S-132 (design 14 §2.4.28): the side-energy M/S split — in an M/S granule M gets
+    /// `b(1 + φ)` and S `b(1 − φ)` of the equal share `b`, `φ = a·max(0, 1 − r/c)`, `r` the S
+    /// share of the granule's MDCT energy from 470 Hz up; `a`, `c` in thousandths (`a` ≤ 1000,
+    /// 1 ≤ `c` ≤ 1000). S keeps 125 bits. Turns C98 (with C107 and C110) off. Call before the
+    /// first [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_side_split(&mut self, a: u16, c: u16) -> Result<(), EncodeError> {
+        if self.pushed() || a > 1000 || c == 0 || c > 1000 {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s132 = Some((a, c));
+        self.coder.s98 = None;
+        Ok(())
+    }
+
+    /// S-132: `[M/S granules split, Σ φ (thousandths), granules with φ > 0, Σ bits moved]`.
+    /// Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn side_split_stats(&self) -> [u64; 4] {
+        self.coder.s132_stats
+    }
+
+    /// R-75: C98 (the S → M move) off. Call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Analysis only, with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn clear_s_to_m(&mut self) -> Result<(), EncodeError> {
+        if self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s98 = None;
+        Ok(())
+    }
+
+    /// S-106 (design 14 §2.4.23): C108 the exposure hold of C98 ([`Self::set_s_to_m21`]) — no
+    /// S → M move in a long M/S granule whose S signal reaches the weaker of L and R within
+    /// `tau` (0…30) dB of that channel's energy. Own granule's lines only (no PE, no mask). Held
+    /// granules skip C98's need count. Call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_c98_expo(&mut self, tau: u8) -> Result<(), EncodeError> {
+        if self.pushed() || tau > 30 {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s106_expo = Some(tau);
+        Ok(())
+    }
+
+    /// S-106 (design 14 §2.4.23): C109 the reservoir-level hold of C98
+    /// ([`Self::set_s_to_m21`]) — no S → M move in a frame that starts with the reservoir below
+    /// `theta` (1…100) % of its largest begin. A level rule only (no PE, no look-ahead). Call
+    /// before the first [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_c98_level(&mut self, theta: u8) -> Result<(), EncodeError> {
+        if self.pushed() || !(1..=100).contains(&theta) {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s106_level = Some(theta);
+        Ok(())
+    }
+
+    /// S-107 (design 14 §2.4.24): C110 the per-granule cap of C98 ([`Self::set_s_to_m21`]) — at
+    /// most `c` (32…4095) bits move from S to M in one granule. A size rule on the granule's own
+    /// move only. Call before the first [`Self::push`], else [`Feature::BandFloor`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_c98_cap(&mut self, c: u16) -> Result<(), EncodeError> {
+        if self.pushed() || !(32..=4095).contains(&c) {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s107_cap = Some(c);
+        Ok(())
+    }
+
+    /// S-121 C119 (design 14 §2.4.25): C98's S → M move ([`Self::set_s_to_m21`]) also in SHORT M/S
+    /// granules, at most `c` (32…4095) bits per SHORT granule (C110's form; NORMAL granules keep
+    /// their own cap). The granule's own move is the only size input. Call before the first
+    /// [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_c98_short(&mut self, c: u16) -> Result<(), EncodeError> {
+        if self.pushed() || !(32..=4095).contains(&c) {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s121_cap = Some(c);
+        Ok(())
+    }
+
+    /// S-108 (design 10 §4.9, measurement only): keep one row per CBR frame of the default
+    /// outer path — `slots q budget need_gr0 need_gr1 bt strong used_bits` (read with
+    /// [`Self::reservoir_census`]); the bytes do not change. Call before the first
+    /// [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_reservoir_census(&mut self) -> Result<(), EncodeError> {
+        if self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s108_census = Some(alloc::vec::Vec::new());
+        Ok(())
+    }
+
+    /// S-108 (design 10 §4.9): C111 the need draw ([`crate::encoder::S108Need`]) on the
+    /// default CBR outer path. Call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_need_draw(&mut self, n: crate::encoder::S108Need) -> Result<(), EncodeError> {
+        if self.pushed() || n.keep > 511 || n.refill > 511 || n.repay == 0 {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s108 = Some(n);
+        Ok(())
+    }
+
+    /// S-108 (design 10 §4.9): C113 (R-62 H1) — a unit's unused bits carry on to the frame's
+    /// next units only `c/8` (0…7) of them, the rest goes to the reservoir. Call before the
+    /// first [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_unit_carry(&mut self, c: u8) -> Result<(), EncodeError> {
+        if self.pushed() || c > 7 {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s108_carry = Some(c);
+        Ok(())
+    }
+
+    /// S-108 C113: bits handed to the reservoir. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn unit_carry_withheld(&self) -> u64 {
+        self.coder.s108_withheld
+    }
+
+    /// S-128: the C112 per-frame record (with the census on), emptying it. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn take_rise_draws(&mut self) -> alloc::vec::Vec<[u32; 5]> {
+        core::mem::take(&mut self.coder.s128_draws)
+    }
+
+    /// S-108: `[frames that drew, bits drawn, frames that repaid, bits repaid]`. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn need_draw_stats(&self) -> [u64; 4] {
+        self.coder.s108_stats
+    }
+
+    /// S-108: the rows of [`Self::set_reservoir_census`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn reservoir_census(&self) -> Option<&[[u32; 8]]> {
+        self.coder.s108_census.as_deref()
+    }
+
+    /// S-107: granules whose move C110 cut. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn c98_capped(&self) -> u64 {
+        self.coder.s107_capped
+    }
+
+    /// S-106: granules C109 held. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn c98_level_held(&self) -> u64 {
+        self.coder.s106_lvl_held
+    }
+
+    /// S-106: granules C108 held. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn c98_expo_held(&self) -> u64 {
+        self.coder.s106_held
+    }
+
+    /// S-105: granules C107 held. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn c98_held(&self) -> u64 {
+        self.coder.s105_held
+    }
+
+    /// S-97 C98: long M/S granules seen, granules with a surplus moved, bits moved. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn s98_stats(&self) -> [u64; 3] {
+        self.coder.s98_stats
+    }
+
+    /// S-98 (design 14 §2.4.15, D-0504): C99 the dense-attack gate of the attack shape
+    /// ([`Self::set_attack_shape`]) — a SHORT run that starts fewer than `m` (1…32) granules
+    /// after the previous run ended keeps the stream's SHORT shaping. Block types only. Call
+    /// before the first [`Self::push`], else [`Feature::QuantShapeCombo`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_dense_gate(&mut self, m: u8) -> Result<(), EncodeError> {
+        if self.pushed() || !(1..=32).contains(&m) {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        self.coder.s99 = Some(m);
+        Ok(())
+    }
+
+    /// S-98 (design 14 §2.4.15): C100 the guard of C98 ([`Self::set_s_to_m21`]) — no S → M
+    /// move in a frame with a non-NORMAL granule, nor in a granule whose MDCT energy (both
+    /// channels) is more than `rise` dB (1…40) over the granule before it or under the next
+    /// granule of the frame. Call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_move_guard(&mut self, rise: u8) -> Result<(), EncodeError> {
+        if self.pushed() || !(1..=40).contains(&rise) {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s100 = Some(rise);
+        Ok(())
+    }
+
+    /// S-99 (design 14 §2.4.16, D-0508): C101 the look-ahead water raise — a CBR frame waits
+    /// for `k` (1…8) granules beyond its own, and an all-NORMAL frame with a SHORT or START
+    /// block among the decided ones gives up `u/64` (1…32) of its slots to the reservoir,
+    /// never below the overflow floor. Block types, `q`, `S`, `Q_max` only. CBR with the ISO
+    /// model; call before the first [`Self::push`], else [`Feature::BandFloor`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_attack_look(&mut self, k: u8, u: u8) -> Result<(), EncodeError> {
+        let cbr = !self.cfg.variable();
+        let iso = self.cfg.psy_model == crate::PsyModel::Iso;
+        if self.pushed() || !cbr || !iso || !(1..=8).contains(&k) || !(1..=32).contains(&u) {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.am_look = Some((k, u));
+        Ok(())
+    }
+
+    /// S-99 C102 (14 §2.4.16): `ΔL` (1…4096) added to the VBR noise target of the SHORT
+    /// granules (on top of the stream's C45 value). VBR only; call before the first
+    /// [`Self::push`], else [`Feature::VbrRef`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_short_dl(&mut self, dl: u16) -> Result<(), EncodeError> {
+        let vbr = self.cfg.vbr.is_some();
+        if self.pushed() || !vbr || !(1..=4096).contains(&dl) {
+            return Err(EncodeError::Unsupported(Feature::VbrRef));
+        }
+        self.coder.am_dl = dl;
+        Ok(())
+    }
+
+    /// S-99 C103 (14 §2.4.16): the band-rise leg of the block decision — an attack also when
+    /// at least `k` (1…10) band groups rose by more than `db` (1…40) dB over their own quiet
+    /// before (a short window against the (b2) pre window), whatever the score and (b2) say.
+    /// Rebuilds the decider with the stream's gates (not with [`Self::set_pre_gate`]'s). Needs
+    /// block switching; call before the first [`Self::push`] on an MPEG-1 stream, else
+    /// [`Feature::AttackGateRange`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_band_rise(&mut self, db: u8, k: u8) -> Result<(), EncodeError> {
+        let on = self.cfg.blocks == BlockMode::Auto;
+        let ok = (1..=40).contains(&db) && (1..=10).contains(&k);
+        if !ok || !on || self.pushed() || self.cfg.header.version.is_lsf() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        let mut g = self.cfg.attack.gates();
+        g.band_leg = Some(k);
+        for d in &mut self.coder.detector {
+            d.set_band_rise(db);
+        }
+        self.coder.outer = crate::outer::for_config(
+            self.cfg.outer_layer(),
+            self.cfg.channels,
+            Some(g),
+            self.cfg.short_draw,
+        );
+        Ok(())
+    }
+
+    /// S-123 (design 09 §6.14): gain-driven scalefactors on the long units of a CBR stream —
+    /// `once = false` ⓐ (`gg` the only searched value, every band's scalefactor the closed-form
+    /// function of it), `true` ⓑ (the start's scalefactors brought down once, then the usual
+    /// search). `lo`/`hi` (0…40): steps under the mask step for bands under / over 4 kHz.
+    /// Call before the first [`Self::push`], else [`Feature::BandFloor`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_gg_driven(&mut self, once: bool, lo: u8, hi: u8) -> Result<(), EncodeError> {
+        self.set_gg_driven_scale(once, lo, hi, false)
+    }
+
+    /// [`Self::set_gg_driven`] with `keep_scale` (S-123 round 2: the start's
+    /// `scalefac_scale` kept for every candidate gain). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_gg_driven_scale(
+        &mut self,
+        once: bool,
+        lo: u8,
+        hi: u8,
+        keep_scale: bool,
+    ) -> Result<(), EncodeError> {
+        if self.pushed() || lo > 40 || hi > 40 {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s123 = Some((once, crate::s123::Margins { lo, hi, keep_scale }));
+        Ok(())
+    }
+
+    /// S-125 kr (09 §6.15): with S-123 ⓑ (`once`), skip its scalefactor cut on a granule whose
+    /// own rise (the detector output its block decision used) is at least `db` (1…30) dB. No
+    /// state between granules. Call before the first [`Self::push`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_gg_rest(&mut self, db: u8) -> Result<(), EncodeError> {
+        if self.pushed() || !(1..=30).contains(&db) {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s125_rest = Some(db);
+        Ok(())
+    }
+
+    /// S-125: units on which S-123 ⓑ rested (measurement). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn s125_rested(&self) -> u64 {
+        self.coder.s125_rested
+    }
+
+    /// S-122 C120 (11 §2.6.16): the sub-block rise leg of the block decision — an attack also
+    /// when one short block's slot energy inside the granule rose more than `db` (3…30) dB over
+    /// the sounding block before it, whatever the score and (b2) say. Only the granule's own
+    /// slots are read. Keeps the decider and its other gates (only this leg is added). Needs
+    /// block switching; call before the first [`Self::push`]
+    /// on an MPEG-1 stream, else [`Feature::AttackGateRange`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_sub_rise(&mut self, db: u8) -> Result<(), EncodeError> {
+        let on = self.cfg.blocks == BlockMode::Auto;
+        if !(3..=30).contains(&db) || !on || self.pushed() || self.cfg.header.version.is_lsf() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        let Some(d) = self.coder.decider_mut() else {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        };
+        d.set_sub_leg();
+        for d in &mut self.coder.detector {
+            d.set_sub_rise(db);
+        }
+        Ok(())
+    }
+
+    /// S-127 (design 11 §2.6.17): with C120 on ([`Self::set_sub_rise`] first), its leg counts
+    /// only when the granule's own (b2) ratio is also above `db` dB (3…30) — the same (b2)
+    /// window as now, nothing carried between granules. Call before the first
+    /// [`Self::push`], else [`Feature::AttackGateRange`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_sub_gate(&mut self, db: u8) -> Result<(), EncodeError> {
+        if !(3..=30).contains(&db)
+            || self.pushed()
+            || self.coder.detector.iter().all(|d| !d.sub_rise_on())
+        {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        let Some(d) = self.coder.decider_mut() else {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        };
+        d.set_sub_gate(crate::attack::libm_free_db(db));
+        Ok(())
+    }
+
+    /// S-130 `ra` (design 09 §2.3.2): after each unit's ISO gain search, one quantisation at
+    /// the same gain and scalefactors with the midpoint boundaries, kept when it fits that
+    /// unit's budget. Call before the first [`Self::push`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_round_fit(&mut self) -> Result<(), EncodeError> {
+        if self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        self.coder.s130_ra = true;
+        Ok(())
+    }
+
+    /// S-130: the `ra` census `[long tried, long N, long over budget, long over format,
+    /// short …, long/short not plain ISO]`. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn round_fit_stats(&self) -> [u64; 10] {
+        self.coder.s130_stats
+    }
+
+    /// S-130 test: the `ra` record (see `FrameEncoder::s130_log`).
+    #[cfg(all(test, feature = "experiments"))]
+    pub(crate) fn s130_log(&self) -> &[[u32; 7]] {
+        &self.coder.s130_log
+    }
+
+    /// S-129 (design 09 §2.3.1): the quantiser's decision boundaries for `k ≥ 1` — 0 ISO
+    /// (`k + 0.5946`, the default), 1 the reconstruction midpoints `t_k`, 2 halfway between.
+    /// **Process-wide** (every encoder in this process), like the R-74 hooks: a measurement
+    /// knob for one-encode-per-process runs. Counting and writing share the one kernel
+    /// (`quant::quant`). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_round_kernel(&mut self, mode: u8) -> Result<(), EncodeError> {
+        if mode > 2 || self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        crate::quant::ROUND_MODE.store(mode, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// S-127 (design 11 §2.6.17): the (b2) gate threshold at `db` dB (3…30; the config allows
+    /// only 15 and 20) — the same window, only the number moves. Needs block switching; call
+    /// before the first [`Self::push`], else [`Feature::AttackGateRange`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_pre_gate_db(&mut self, db: u8) -> Result<(), EncodeError> {
+        if !(3..=30).contains(&db) || self.cfg.blocks != BlockMode::Auto || self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        let Some(d) = self.coder.decider_mut() else {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        };
+        d.set_pre_gate(crate::attack::libm_free_db(db));
+        Ok(())
+    }
+
+    /// S-101 C104 (14 §2.4.18): the SHORT shape headroom — before the gain search, a SHORT
+    /// granule's scalefactors may lift the quantiser-range floor of `global_gain` at most `h`
+    /// (0…60) steps over the flat one (no scalefactors); the bands above it are lowered once.
+    /// Call before the first [`Self::push`], else [`Feature::BandFloor`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_shape_headroom(&mut self, h: u8) -> Result<(), EncodeError> {
+        if self.pushed() || h > 60 {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s101_head.0 = Some(h);
+        Ok(())
+    }
+
+    /// S-101 C105 (14 §2.4.18): the SHORT granule's second channel in M/S frames — with a
+    /// weighted split (S2) each unit of a SHORT granule gets at least `⌊φ/8⌋` (1…8) of its
+    /// equal share; with the equal split, M takes the granule's whole pot when the granule's
+    /// S is silent. MPEG-1 CBR/ABR gain path; call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_short_split(&mut self, phi: u8) -> Result<(), EncodeError> {
+        if self.pushed() || self.cfg.header.version.is_lsf() || !(1..=8).contains(&phi) {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s101_split = Some(phi);
+        Ok(())
+    }
+
+    /// S-101 C105: `(units raised to the floor, silent-S granules whose pot went to M)`.
+    /// Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn s101_split_stats(&self) -> (u64, u64) {
+        self.coder.s101_split_stats
+    }
+
+    /// S-102 C106 (14 §2.4.19): the long-granule shape headroom — [`Self::set_shape_headroom`]
+    /// for NORMAL, START and STOP granules (MPEG-1). Call before the first [`Self::push`],
+    /// else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_long_headroom(&mut self, h: u8) -> Result<(), EncodeError> {
+        if self.pushed() || self.cfg.header.version.is_lsf() || h > 60 {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s102_lhead.0 = Some(h);
+        Ok(())
+    }
+
+    /// S-102 C106: long units whose scalefactors the headroom lowered. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn s102_lhead_units(&self) -> u64 {
+        self.coder.s102_lhead.1
+    }
+
+    /// S-101 C104: SHORT units whose scalefactors the headroom lowered. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn s101_head_units(&self) -> u64 {
+        self.coder.s101_head.1
+    }
+
+    /// S-101 (14 §2.4.18): turn on the fit census (measurement only — the bytes do not
+    /// change). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_fit_census(&mut self) {
+        self.coder.s101_fit = Some([[0; 4]; 3]);
+    }
+
+    /// S-101: the fit census per block class (NORMAL, START/STOP, SHORT) — `[units, under
+    /// budget by ≥ 128 bits, of those capped by the quantiser range, bits they left]`. Only
+    /// with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn s101_fit_census(&self) -> Option<[[u64; 4]; 3]> {
+        self.coder.s101_fit
+    }
+
+    /// S-99: `[C101 frames that gave up bits, C101 bytes given up]`. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn s99_stats(&self) -> [u64; 2] {
+        [self.coder.am_look_stats.0, self.coder.am_look_stats.1]
+    }
+
+    /// S-98: `[C99 SHORT granules kept, SHORT granules seen, C100 granules held]`. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn s98_gate_stats(&self) -> [u64; 3] {
+        [
+            self.coder.s99_stats.0,
+            self.coder.s99_stats.1,
+            self.coder.s100_held,
+        ]
+    }
+
+    /// S-97 C97: units probed, fitted again, extra bits granted, extra bits used, redone
+    /// units NORMAL / START·STOP / SHORT. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn s97_stats(&self) -> [u64; 7] {
+        self.coder.s97_stats
+    }
+
+    /// D-0502 C96: granules weighted as after silence. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn silence_draw_hits(&self) -> u64 {
+        self.coder.s96_silence_hits
+    }
+
+    /// S-96 (design 14 §2.4.13): C93 the quiet sparse floor of a VBR stream — a long unit whose
+    /// level `10·log₁₀ ΣE_b` (decoder scale) is below `level` dB (−90…0) and which has at most
+    /// `bands` bands (1…22) within 30 dB of its loudest takes its mask `2^{−h/1024}` lower
+    /// (`h` 1…4096). VBR only (not ABR); call before the first [`Self::push`], else
+    /// [`Feature::VbrRef`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_quiet_floor(&mut self, level: i8, bands: u8, h: u16) -> Result<(), EncodeError> {
+        if self.cfg.vbr.is_none()
+            || self.cfg.abr.is_some()
+            || self.pushed()
+            || !(-90..=0).contains(&level)
+            || !(1..=22).contains(&bands)
+            || !(1..=4096).contains(&h)
+        {
+            return Err(EncodeError::Unsupported(Feature::VbrRef));
+        }
+        self.coder.s96_quiet = Some((level, bands, h));
+        Ok(())
+    }
+
+    /// S-96 (design 14 §2.4.13): C94 the window-gain cap — every SHORT window's
+    /// `subblock_gain` at most `k` (0…7; the 11 §7.2 rule gives a window `12·sbg` dB finer
+    /// steps the quieter it is than the loudest). MPEG-1 and LSF; call before the first
+    /// [`Self::push`], else [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_sbg_cap(&mut self, k: u8) -> Result<(), EncodeError> {
+        if self.pushed() || k > 7 {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        self.coder.s96_sbg = Some(k);
+        Ok(())
+    }
+
+    /// S-109 (design 11 §7.3.1): C114 — every SHORT unit keeps `scalefac_scale = 0` (the
+    /// closed-form start re-expressed with `g = 2`, scalefactors clipped at `SFMAX`; no later
+    /// step picks scale 1). Mixed blocks are not coded. Any rate mode; call before the first
+    /// [`Self::push`], else [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_short_scale0(&mut self, on: bool) -> Result<(), EncodeError> {
+        if self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        self.coder.s109_scale0 = on;
+        Ok(())
+    }
+
+    /// S-110 (design 11 §7.3.1, D-0540): C114 on CBR streams only, with C94's window-gain cap
+    /// `cap` (0…7, `None` = the 11 §7.2 rule) — on a VBR or ABR stream the call changes
+    /// nothing (the bytes stay those of the default). Call before the first [`Self::push`],
+    /// else [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_short_scale0_cbr(&mut self, cap: Option<u8>) -> Result<(), EncodeError> {
+        if self.pushed() || cap.is_some_and(|k| k > 7) {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        if self.cfg.vbr.is_none() && self.cfg.abr.is_none() {
+            self.coder.s109_scale0 = true;
+            if cap.is_some() {
+                self.coder.s96_sbg = cap;
+            }
+        }
+        Ok(())
+    }
+
+    /// S-112 C116 (design 11 §2.6.13): the (b2) gate of a granule with an onset anchors its
+    /// windows at `max(onset − k, j0)` (`j0` the attack's first candidate slot) — `k` 0…8,
+    /// 0 = off, 8 = always the first candidate. Every rate mode (`cbr_only`: CBR streams
+    /// only, VBR/ABR keep their bytes). Call before the first [`Self::push`] with automatic
+    /// block switching, else [`Feature::AttackGateRange`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_gate_anchor(&mut self, k: u8, cbr_only: bool) -> Result<(), EncodeError> {
+        let on = self.cfg.blocks == BlockMode::Auto;
+        if k > 8 || !on || self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        if cbr_only && (self.cfg.vbr.is_some() || self.cfg.abr.is_some()) {
+            return Ok(());
+        }
+        for d in &mut self.coder.detector {
+            d.set_gate_back(k);
+        }
+        Ok(())
+    }
+
+    /// S-117 M1·M2 (design 11 §2.6.16): extra (b2) pre windows for an onset — `mask` bit 0
+    /// M1 (the head of the block's own long MDCT window), bit 1 M2 (the pre window half its
+    /// length earlier); the smallest pre sum is used. `cbr_only` leaves VBR/ABR untouched.
+    /// Call before the first [`Self::push`] with automatic block switching, else
+    /// [`Feature::AttackGateRange`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_pre_alt(&mut self, mask: u8, cbr_only: bool) -> Result<(), EncodeError> {
+        let on = self.cfg.blocks == BlockMode::Auto;
+        if !(1..=3).contains(&mask) || !on || self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        if cbr_only && (self.cfg.vbr.is_some() || self.cfg.abr.is_some()) {
+            return Ok(());
+        }
+        for d in &mut self.coder.detector {
+            d.set_pre_alt(mask);
+        }
+        Ok(())
+    }
+
+    /// S-115 C117 (design 11 §2.6.14): an onset is gated at the onset itself instead of the
+    /// C116 anchor when the previous block is already SHORT (the attack's tail) or the onset
+    /// slot is `≥ late` (12…18; 18 = the tail test alone). Acts only where C116 is on (see
+    /// [`Self::set_gate_anchor`] — a `cbr_only` anchor leaves VBR/ABR bytes alone). Call
+    /// before the first [`Self::push`] with automatic block switching, after any setter
+    /// that rebuilds the block decider, else [`Feature::AttackGateRange`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_anchor_guard(&mut self, late: u8) -> Result<(), EncodeError> {
+        let on = self.cfg.blocks == BlockMode::Auto;
+        if !(12..=18).contains(&late) || !on || self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        if let Some(d) = self.coder.decider_mut() {
+            d.set_anchor_guard(late);
+        }
+        Ok(())
+    }
+
+    /// S-116 C118 (design 11 §3.4): an attack whose onset slot is `≥ late` (12…17) does not
+    /// ask its own block SHORT; block `b + 1` takes it through the usual spill, block `b`
+    /// becomes START. `cbr_only` leaves VBR/ABR untouched (as [`Self::set_gate_anchor`]).
+    /// Call before the first [`Self::push`] with automatic block switching, after any setter
+    /// that rebuilds the block decider, else [`Feature::AttackGateRange`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_late_next(&mut self, late: u8, cbr_only: bool) -> Result<(), EncodeError> {
+        let on = self.cfg.blocks == BlockMode::Auto;
+        if !(12..=17).contains(&late) || !on || self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        if cbr_only && (self.cfg.vbr.is_some() || self.cfg.abr.is_some()) {
+            return Ok(());
+        }
+        if let Some(d) = self.coder.decider_mut() {
+            d.set_late_next(late);
+        }
+        Ok(())
+    }
+
+    /// S-119 E1 (design 09 §6.13.6): the C39 gain–scalefactor shift (`gg_shift`) only on
+    /// steady long granules — NORM with NORM before it and no START/SHORT after it, from the
+    /// block types already decided (no look-ahead; an undecided next granule counts as
+    /// NORM). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_gg_steady(&mut self) {
+        self.coder.s119.0 = true;
+    }
+
+    /// S-112: record the block decider's per-granule traces (detector output, score `z`,
+    /// path, `att`, `need` per channel) — measurement only, the bytes are unchanged. Call
+    /// before the first [`Self::push`]; no effect without a greedy decider. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_block_trace(&mut self) {
+        if let Some(d) = self.coder.decider_mut() {
+            d.trace_on();
+        }
+    }
+
+    /// S-118 X2 (design 10 §4.10): the frame's units share the frame budget by their need —
+    /// `r_u = (8 − α)·mean(N) + α·N_u` with `N_u` the coder's count at the unit's own mask
+    /// target (once, before its search), `alpha` in eighths 1…8; a unit takes
+    /// `remaining · r_u / Σ_{left} r`. `cbr_only` leaves VBR/ABR untouched. Call before the
+    /// first [`Self::push`], else [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_x2(&mut self, alpha: u8, cbr_only: bool) -> Result<(), EncodeError> {
+        if !(1..=8).contains(&alpha) || self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        if cbr_only && (self.cfg.vbr.is_some() || self.cfg.abr.is_some()) {
+            return Ok(());
+        }
+        self.coder.s118 = Some(alpha);
+        Ok(())
+    }
+
+    /// S-118 X2 floor form (design 10 §4.10): a unit's budget is at least
+    /// `min(κ·N_u, remaining)` (`kappa` 1…8, `N_u` as [`Self::set_x2`]); the split is
+    /// otherwise unchanged. `cbr_only` leaves VBR/ABR untouched. Call before the first
+    /// [`Self::push`], else [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_x2_floor(&mut self, kappa: u8, cbr_only: bool) -> Result<(), EncodeError> {
+        if !(1..=8).contains(&kappa) || self.pushed() {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        if cbr_only && (self.cfg.vbr.is_some() || self.cfg.abr.is_some()) {
+            return Ok(());
+        }
+        self.coder.s118_floor = Some(kappa);
+        Ok(())
+    }
+
+    /// S-118: X2 keeps the frame's reservoir draw on its granule (10 §4.8) and splits only
+    /// the frame's own share by need. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_x2_keep_draw(&mut self) {
+        self.coder.s118_keep = true;
+    }
+
+    /// S-118: `N_u` from the unit's SMR sum (per band, dB) instead of the coder's count.
+    /// Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_x2_smr(&mut self) {
+        self.coder.s118_smr = true;
+    }
+
+    /// S-118: record per frame `[frame, N×4, budget×4, bits×4]` (the units' need counts, the
+    /// budgets they got and the bits they wrote). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_x2_census(&mut self) {
+        self.coder.s118_census = Some(alloc::vec::Vec::new());
+    }
+
+    /// S-118: the recorded census rows (empty when off). Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn x2_census(&mut self) -> alloc::vec::Vec<[u32; 13]> {
+        self.coder.s118_census.take().unwrap_or_default()
+    }
+
+    /// S-112: the recorded traces, oldest granule first (empty when off). Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn block_trace(&mut self) -> alloc::vec::Vec<[crate::blocks::Trace; 2]> {
+        self.coder
+            .decider_mut()
+            .and_then(|d| d.trace().map(<[_]>::to_vec))
+            .unwrap_or_default()
+    }
+
+    /// S-111 W1 (design 11 §7.2.2, D-0544): window gains and scalefactor raises only from a
+    /// SHORT granule's attack edge window on — the first window more than `e_db` dB (1…40)
+    /// above the window before it; the windows before the edge take `subblock_gain` 0 and
+    /// `sf` 0 at the closed-form start. `None` = 11 §7.2. Every rate mode; call before the
+    /// first [`Self::push`], else [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_edge_window(&mut self, e_db: Option<u8>) -> Result<(), EncodeError> {
+        if self.pushed() || e_db.is_some_and(|e| !(1..=40).contains(&e)) {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        self.coder.s111_edge = e_db;
+        Ok(())
+    }
+
+    /// S-113 G1 (design 11 §7.2.3, D-0548): W1's depth threshold — a window before the
+    /// edge loses its gains only when it is more than `d_db` dB (1…60) below the granule's
+    /// largest window; `0` = every window before the edge (S-111). Call before the first
+    /// [`Self::push`], else [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_edge_depth(&mut self, d_db: u8) -> Result<(), EncodeError> {
+        if self.pushed() || d_db > 60 {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        self.coder.s113_depth = d_db;
+        Ok(())
+    }
+
+    /// S-111 W1 on CBR streams only (VBR/ABR unchanged — the bytes of the default).
+    /// Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_edge_window_cbr(&mut self, e_db: Option<u8>) -> Result<(), EncodeError> {
+        self.set_edge_window(e_db)?;
+        if self.cfg.vbr.is_some() || self.cfg.abr.is_some() {
+            self.coder.s111_edge = None;
+        }
+        Ok(())
+    }
+
+    /// S-109 round 2 (design 11 §7.3.1): C114 `keep:T` — with [`Self::set_short_scale0`], a
+    /// SHORT closed-form start at scale 1 whose re-expression would clip `t` (1…39) or more
+    /// bands at `SFMAX` keeps scale 1 (0 = C114 as is). Call before the first
+    /// [`Self::push`], else [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_short_scale0_keep(&mut self, t: u8) -> Result<(), EncodeError> {
+        if self.pushed() || t > 39 {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        self.coder.s109_keep = t;
+        Ok(())
+    }
+
+    /// S-114 (design 11 §7.3.1, D-0549): the C114 guard — with C114 on, a SHORT closed-form
+    /// start at scale 1 whose scale-0 re-expression would fall short by at most `g` (1…15)
+    /// scale-0 steps in its worst band (`0 < max_b (2·sf_b − SFMAX_b) ≤ g`) keeps scale 1; a
+    /// start that would not be clipped, or clipped by more (a range saturated at scale 1
+    /// too), is re-expressed as before. `0` = off. Call before the first [`Self::push`], else
+    /// [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_short_scale0_guard(&mut self, g: u8) -> Result<(), EncodeError> {
+        if self.pushed() || g > 15 {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        self.coder.s114_guard = g;
+        Ok(())
+    }
+
+    /// S-109: count the coded SHORT units (see [`Self::short_census`]). Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_short_census(&mut self, on: bool) {
+        self.coder.s109_census = on.then_some([0; 4]);
+    }
+
+    /// S-109: the SHORT census — `[units, sbg ≠ 0, scale 1, part2+3 bits]` of the coded
+    /// SHORT granule·channels. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn short_census(&self) -> Option<[u64; 4]> {
+        self.coder.s109_census
+    }
+
+    /// S-96 (design 14 §2.4.13): C95 the low-band SNR floor — the noise target of the long
+    /// bands `0..=k` (`k` 0…5) at most `10^{−s/10}` of the band's own energy (`s` 1…40 dB).
+    /// MPEG-1 and LSF, any rate mode; call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_low_snr(&mut self, snr: u8, k: u8) -> Result<(), EncodeError> {
+        if self.pushed() || !(1..=40).contains(&snr) || k > 5 {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s96_low = Some((snr, k));
+        Ok(())
+    }
+
+    /// S-96 round 2: C95 only on a bottom band at least `g` dB (1…60) under the unit's loudest
+    /// band; 0 = every band (the first round). Call before the first [`Self::push`], else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_low_snr_gate(&mut self, g: u8) -> Result<(), EncodeError> {
+        if self.pushed() || g > 60 {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s96_low_gate = g;
+        Ok(())
+    }
+
+    /// S-96: SHORT frames re-weighted by C92; long units C93 lowered; long VBR units seen.
+    /// Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn s96_stats(&self) -> (u64, u64, u64) {
+        self.coder.s96_stats
+    }
+
+    /// S-95: frames W skipped by C89 and coder counts made by the W search. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn w_guard_stats(&self) -> (u64, u64) {
+        self.coder.s95_stats
+    }
+
+    /// S-94 (design 14 §2.4.11, D-0492): `low_margin = (x, g)` C88 — a NORM unit of an all-NORM
+    /// frame whose channel's last coded `global_gain` was ≥ `g` takes its mask `x/2` dB lower
+    /// up to 2 kHz and `x/4` dB lower up to 18 kHz (`x` 1…12); `share_floor` the C87 floor —
+    /// no unit's count under `φ/8` of the frame's mean (1…8). MPEG-1 only; call before the
+    /// first [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_two_places(
+        &mut self,
+        low_margin: Option<(u8, u8)>,
+        share_floor: Option<u8>,
+    ) -> Result<(), EncodeError> {
+        if self.pushed()
+            || self.cfg.header.version.is_lsf()
+            || low_margin.is_some_and(|(x, _)| !(1..=12).contains(&x))
+            || share_floor.is_some_and(|p| !(1..=8).contains(&p))
+        {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s94 = (low_margin, share_floor);
+        Ok(())
+    }
+
+    /// S-94: C88 candidate units and all units coded. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn two_places_stats(&self) -> (u64, u64) {
+        self.coder.s94_stats
+    }
+
+    /// S-93 (design 14 §2.4.10, D-0491): the CBR fidelity mode — `margin_db` C86 the even mask
+    /// margin (0…20 dB: every band mask taken `m` dB lower), `worst_first` C87 the frame's
+    /// units split so each sits the same number of gain steps under its own mask target
+    /// (`Some(0)`), or (`Some(f)`, 1…60) each reaches at least `f` steps under it where the
+    /// other units' equal shares allow.
+    /// MPEG-1 only; call before the first [`Self::push`], else [`Feature::BandFloor`]. Only
+    /// with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_fidelity(
+        &mut self,
+        margin_db: Option<u8>,
+        worst_first: Option<u8>,
+    ) -> Result<(), EncodeError> {
+        if self.pushed()
+            || self.cfg.header.version.is_lsf()
+            || margin_db.is_some_and(|m| m > 20)
+            || worst_first.is_some_and(|f| f > 60)
+        {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.fid = (margin_db, worst_first);
+        // 10^{−m/10} without `std`: m steps of 10^{−0.1}.
+        self.coder.fid_scale = (0..margin_db.unwrap_or(0)).fold(1.0f32, |a, _| a * 0.794_328_2);
+        Ok(())
+    }
+
+    /// S-93: C87 frames split and the mean common margin `δ` (gain steps). Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn fidelity_stats(&self) -> (u64, f64) {
+        let (n, s) = self.coder.fid_stats;
+        (n, if n > 0 { s as f64 / n as f64 } else { 0.0 })
+    }
+
+    /// S-92 (design 14 §2.4.9, C85): the safe-funding gate — granules of a frame with a
+    /// non-NORM block, within `k` (0…8) granules after a SHORT, or after a coded margin
+    /// `gg0 − gg` below `tau` (0…60) steps keep the C79 cut, no C70 and the equal M/S split;
+    /// the others blend the weighted split by `strength/4` (1…4). MPEG-1 only; call before
+    /// the first [`Self::push`], else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_safe_funding(&mut self, tau: u8, k: u8, strength: u8) -> Result<(), EncodeError> {
+        if self.pushed()
+            || self.cfg.header.version.is_lsf()
+            || tau > 60
+            || k > 8
+            || !(1..=4).contains(&strength)
+        {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.s92 = Some((tau, k, strength));
+        Ok(())
+    }
+
+    /// S-92: granules staged unsafe and all granules staged. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn safe_funding_stats(&self) -> (u64, u64) {
+        self.coder.s92_stats
+    }
+
+    /// S-91: C83 units raised to the floor, C84 frames drawn above and saved below the outer
+    /// budget. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn split_guard_stats(&self) -> (u64, u64, u64) {
+        self.coder.s91_stats
+    }
+
+    /// S-87 (design 14 §2.4.5, C78): the C70 attack-granule guard — on a SHORT or START/STOP
+    /// granule and on the next `k` long granules (0…8) of the same channel slot after a SHORT,
+    /// the C70 sfb 21 target and start-gain pull are left out (the granule's own block type and
+    /// the slot's last SHORT only — no look-ahead, no PE). No effect without C70. Call before
+    /// the first [`Self::push`] on an MPEG-1 stream, else [`Feature::BandFloor`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_hf21_attack(&mut self, k: u8) -> Result<(), EncodeError> {
+        if k > 8 || self.pushed() || self.cfg.header.version.is_lsf() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.hf21_att = Some(k);
+        Ok(())
+    }
+
+    /// S-85 (design 11 §2.6.12, C77): the block decision's (b2) gate — `db` replaces its
+    /// threshold (3, 6, 9, 12, 15 or 20 dB; `None` keeps the stream's), and `lone` lets an
+    /// attack the gate stops pass when the channel's last attack is more than `k` granules
+    /// back (1…8). Needs block switching with (b2) on. Call before the first [`Self::push`] on
+    /// an MPEG-1 stream, else [`Feature::AttackGateRange`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_pre_gate(&mut self, db: Option<u8>, lone: Option<u8>) -> Result<(), EncodeError> {
+        let ok_db = db.is_none_or(|d| crate::blocks::pre_gate_low_of_db(d).is_some());
+        let ok_lone = lone.is_none_or(|k| (1..=8).contains(&k));
+        let on = self.cfg.blocks == BlockMode::Auto && self.cfg.attack.pre_gate_db.is_some();
+        if !ok_db || !ok_lone || !on || self.pushed() || self.cfg.header.version.is_lsf() {
+            return Err(EncodeError::Unsupported(Feature::AttackGateRange));
+        }
+        let mut g = self.cfg.attack.gates();
+        if let Some(d) = db {
+            g.pre_gate = crate::blocks::pre_gate_low_of_db(d);
+        }
+        g.pre_gate_lone = lone;
+        self.coder.outer = crate::outer::for_config(
+            self.cfg.outer_layer(),
+            self.cfg.channels,
+            Some(g),
+            self.cfg.short_draw,
+        );
+        Ok(())
+    }
+
+    /// S-84 (design 09 §6.10.4, C76): the attack granules' own quantisation shaping `α = k/8`
+    /// (`k` 0…8, 8 = the mask's own steps) — `short` the SHORT granules, `trans` START/STOP —
+    /// instead of the stream's (`None` keeps it). Unlike `Overrides::quant_shape_short` it is
+    /// a setter, so VBR/ABR streams take it. Call before the first [`Self::push`] on an MPEG-1
+    /// stream, else [`Feature::QuantShapeCombo`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_attack_shape(
+        &mut self,
+        short: Option<u8>,
+        trans: Option<u8>,
+    ) -> Result<(), EncodeError> {
+        let bad = |k: Option<u8>| k.is_some_and(|k| k > 8);
+        if bad(short) || bad(trans) || self.pushed() || self.cfg.header.version.is_lsf() {
+            return Err(EncodeError::Unsupported(Feature::QuantShapeCombo));
+        }
+        self.coder.attack_shape = (short, trans);
+        Ok(())
+    }
+
+    /// S-82 (design 14 §3.2.4.2): the reach of a C71-rescued band its scalefactor cannot make
+    /// fine enough ([`crate::bandwidth::Reach`]; `Pull(l)` with `l` 1…15). Call before the first
+    /// [`Self::push`] on an MPEG-1 stream, else [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_reach(&mut self, r: crate::bandwidth::Reach) -> Result<(), EncodeError> {
+        let ok = match r {
+            crate::bandwidth::Reach::Scale => true,
+            crate::bandwidth::Reach::Pull(l) => (1..=15).contains(&l),
+        };
+        if !ok || self.pushed() || self.cfg.header.version.is_lsf() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.reach = Some(r);
+        Ok(())
+    }
+
+    /// S-80 (design 14 §3.2.4, measurement only): count long sfb 17–20 band·granule·channel
+    /// slots with energy by outcome (coded / zero at the start / sf beyond SFMAX / zero after
+    /// the gain search). No effect on the bytes. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_hole_census(&mut self) {
+        self.coder.hole_census = Some([0; 5]);
+    }
+
+    /// S-83 (design 14 §3.2.5, measurement only): count long sfb 17–21 band·granule·channel
+    /// slots with energy by outcome and the on/off flips between active long granules of a
+    /// channel slot. No effect on the bytes. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_flip_census(&mut self) {
+        self.coder.flip_census = Some([[0; 8]; 5]);
+    }
+
+    /// Task E-94 (tests): log every granule the gain path writes — `(values, plan)` — from
+    /// now on.
+    #[cfg(test)]
+    pub(crate) fn log_plans(&mut self) {
+        self.coder.plan_log = Some(Vec::new());
+    }
+
+    /// Task E-94 (tests): the logged granules and the stream's `sfb_row`.
+    #[cfg(test)]
+    pub(crate) fn take_plans(&mut self) -> (Vec<([i32; 576], crate::huffman::HuffPlan)>, usize) {
+        (
+            self.coder.plan_log.take().unwrap_or_default(),
+            self.cfg.sfb_row,
+        )
+    }
+
+    /// S-83 (design 14 §3.2.5): the high-band hold of long granules ([`crate::bandwidth::HfKeep`]).
+    /// Call before the first [`Self::push`] on an MPEG-1 stream with a valid hold, else
+    /// [`Feature::BandFloor`]. Only with `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn set_hf_keep(&mut self, k: crate::bandwidth::HfKeep) -> Result<(), EncodeError> {
+        if !k.is_valid() || self.pushed() || self.cfg.header.version.is_lsf() {
+            return Err(EncodeError::Unsupported(Feature::BandFloor));
+        }
+        self.coder.hf_keep = Some(k);
+        Ok(())
+    }
+
     /// Whether input has been pushed (or is held by the E-83 look-ahead): the setters
     /// that must come before the first [`Self::push`] refuse after it.
     #[cfg_attr(not(feature = "experiments"), allow(dead_code))]
@@ -4582,10 +6306,29 @@ impl Encoder {
         let Some(look) = self.look.take() else {
             return Ok(());
         };
-        let Look { acc, buf } = look;
+        let Look { acc, buf, .. } = look;
         self.decide_hf(acc.finish());
         // Finite already (counted when held), so pushing them counts nothing twice.
         self.push_with(&buf, same)
+    }
+
+    /// Task E-91 (T-182 finding): decide VBR V4's C68 on the whole input `pcm` (interleaved, at
+    /// the input rate — all of what will be pushed) as [`encode_to_vec`] does, instead of the
+    /// streaming look-ahead's first [`crate::elastic::V4_LOOK_S`] s. For measurement paths that
+    /// hold the whole input but run the streaming encoder (for its [`EncoderStats`]): with this
+    /// their bytes are [`encode_to_vec`]'s. No effect when no look-ahead is waiting (other
+    /// steps, an experiment arm with its own C68) or after the first [`Self::push`]. Only with
+    /// `experiments`.
+    #[cfg(feature = "experiments")]
+    #[doc(hidden)]
+    pub fn decide_on_whole(&mut self, pcm: &[f32]) {
+        if self.values_in != 0 {
+            return;
+        }
+        if let Some((ch, rate)) = self.look.as_ref().map(|l| (l.ch, l.rate)) {
+            let feat = whole_feat_of(ch, rate, pcm, &mut Meter::none());
+            self.decide_hf(feat);
+        }
     }
 
     /// Task E-83: whether VBR V4's look-ahead is waiting for its decision ([`Self::decide_hf`]
@@ -4615,10 +6358,28 @@ impl Encoder {
             #[cfg(feature = "experiments")]
             vbr_gk_att: (self.coder.vbr_gk_att_state.2, self.coder.vbr_gk_att_state.3),
             #[cfg(feature = "experiments")]
+            hf21_pulls: self.coder.hf21_pulls,
+            #[cfg(feature = "experiments")]
+            hole_census: self.coder.hole_census.unwrap_or([0; 5]),
+            #[cfg(feature = "experiments")]
+            flip_census: self.coder.flip_census.unwrap_or([[0; 8]; 5]),
+            #[cfg(feature = "experiments")]
+            keep_hits: self.coder.keep_hits,
+            #[cfg(feature = "experiments")]
+            rescue_hits: self.coder.rescue_hits,
+            #[cfg(feature = "experiments")]
+            hf21_skips: self.coder.hf21_skips,
+            #[cfg(feature = "experiments")]
+            hf21_att_skips: self.coder.hf21_att_skips,
+            #[cfg(feature = "experiments")]
+            eff_floor: self.coder.eff_stats,
+            #[cfg(feature = "experiments")]
             vbr_kf: self.coder.vbr_kf_state,
             gain_ms: self.coder.gain_ms_stats,
             short_draw: self.coder.sdr_stats,
             vbr_capped: self.vbr_capped,
+            #[cfg(feature = "experiments")]
+            vbr_mdb_sum: self.mdb_sum,
             file_bps: self.bps(self.var_bytes, self.frames),
             abr_active_bps: self
                 .abr
@@ -5111,6 +6872,17 @@ impl Encoder {
         }
     }
 
+    /// The VBR frame's bitrate index: the smallest that holds it (17 §10.5), or with the S-81
+    /// reservoir hold (17 §10.23, C72) the smallest that also keeps the held level.
+    fn vbr_index(&self, overhead: usize, r: usize, used: usize, max_begin: usize) -> u8 {
+        if let Some(h) = self.vbr_hold {
+            return h
+                .pick(&self.cfg.header, overhead, r, used, max_begin)
+                .unwrap_or(crate::vbr::I_MAX);
+        }
+        crate::vbr::pick_index(&self.cfg.header, overhead, r, used).unwrap_or(crate::vbr::I_MAX)
+    }
+
     /// VBR frame (design 17 §10.5, task E-11a): code at the noise target, take the smallest
     /// bitrate index whose slots plus the reservoir hold it (no padding), place it as a CBR
     /// frame (10 §4.2–§4.3).
@@ -5142,9 +6914,9 @@ impl Encoder {
         self.vbr_capped += u64::from(coded.capped);
         self.frames += 1;
         let used = main.bit_len().div_ceil(8);
-        let index = coded.fixed.unwrap_or_else(|| {
-            crate::vbr::pick_index(&cfg.header, overhead, r, used).unwrap_or(crate::vbr::I_MAX)
-        });
+        let index = coded
+            .fixed
+            .unwrap_or_else(|| self.vbr_index(overhead, r, used, max_begin));
         header.bitrate_index = index;
         let len = crate::vbr::frame_len_at(&cfg.header, index);
         let slots = len - overhead;
@@ -5177,6 +6949,10 @@ impl Encoder {
         #[allow(clippy::cast_possible_truncation)] // ≤ 511
         {
             si.main_data_begin = r as u16;
+        }
+        #[cfg(feature = "experiments")]
+        {
+            self.mdb_sum += r as u64;
         }
         #[cfg(feature = "experiments")]
         self.log_e63(&header, &si, step, taped, budget, main.bit_len(), r, len);
@@ -5424,6 +7200,339 @@ fn gk_v1_engaged(cfg: &EncoderConfig, c: &Config) -> bool {
         && !explicit_l
 }
 
+/// Task E-89 (D-0469 — T-180 passed cells of S-79's C70, design 14 §2.4·§2.4.1): where the
+/// sfb 21 noise target `M₂₁ ← min(M₂₁, 10^{−snr/10}·E₂₁)` and the start-gain pull are on by
+/// default, the one table. A row applies to a stream that is all of
+///
+/// | condition | value | why |
+/// |---|---|---|
+/// | preset | [`Preset::Normal`] | the measured preset |
+/// | rate | the caller's [`RateMode`] of the row: CBR 192 or 256, or VBR quality 2 (an integer — there is no fractional V; V1 and V3 are not rows, and V1's two-pass `HighQuality` stays as it was) | T-180 cells CBR 256 and V2 (CBR 192·320 and ABR 256 failed); task E-92: T-183 Ⓖ192 (C70 with the S-82 `near` guard) |
+/// | stream | MPEG-1 44.1/48 kHz, any channels | the sets' rates (T-180 public 24: 48 kHz stereo, 44.1 kHz mono) |
+///
+/// with [`RateTable::Auto`] on the measured quantisation path; off switch
+/// [`Overrides::no_hf21`] (it also turns the row's guard off). An experiment
+/// `Encoder::set_hf21` / `set_hf21_guard` replaces the row's values.
+///
+/// | mode | `snr` (dB) | short sfb 12 | pull `L_max` | `near` guard δ (dB) | measured |
+/// |---|---|---|---|---|---|
+/// | CBR 192 | 12 | no | 2 | 10 (C70 only where sfb 21 is within 10 dB of its mask; hold 0, no afford) | S-82 ES, T-183 Ⓖ192 (ViSQOL +0.022, 2f −0.23) |
+/// | CBR 256 | 12 | no | 4 | — | S-79 ES, T-180 Ⓗ (ViSQOL +0.049, 2f +0.07) |
+/// | VBR V2 | 12 | no | 2 | — | S-79 ES, T-180 Ⓗ (ViSQOL +0.028, 2f −0.04, size +2.74 %) |
+pub(crate) const HF21_DEFAULT: [(RateMode, u8, bool, u8, Option<u8>); 3] = [
+    (RateMode::Cbr { kbps: 192 }, 12, false, 2, Some(10)),
+    (RateMode::Cbr { kbps: 256 }, 12, false, 4, None),
+    (RateMode::Vbr { quality: 2 }, 12, false, 2, None),
+];
+
+/// Tasks E-89·E-90: the streams the T-180 / T-181 defaults were measured on — [`Preset::Normal`],
+/// [`RateTable::Auto`] on the measured quantisation path, MPEG-1 44.1/48 kHz.
+fn on_c7x_path(cfg: &EncoderConfig, c: &Config) -> bool {
+    let o = &cfg.overrides;
+    let fs = c.header.sample_rate_hz();
+    matches!(cfg.preset, Preset::Normal)
+        && o.rate_table == RateTable::Auto
+        && o.on_measured_path()
+        && !c.header.version.is_lsf()
+        && (fs == 44_100 || fs == 48_000)
+}
+
+/// Task E-89: the [`HF21_DEFAULT`] row of a stream, as the frame coder's values — the target
+/// and pull, and (task E-92) the row's S-82 guard; `None` when no row applies (see the
+/// table's conditions).
+fn hf21_default(
+    cfg: &EncoderConfig,
+    c: &Config,
+) -> Option<(crate::bandwidth::Hf21, Option<crate::bandwidth::Hf21Guard>)> {
+    if cfg.overrides.no_hf21 || !on_c7x_path(cfg, c) {
+        return None;
+    }
+    let (_, snr, short, pull, near) = HF21_DEFAULT.into_iter().find(|r| r.0 == cfg.mode)?;
+    // A VBR row is the VBR stream it names (not an ABR whose key reads as that step).
+    if matches!(cfg.mode, RateMode::Vbr { .. }) && (c.abr.is_some() || c.vbr.is_none()) {
+        return None;
+    }
+    let guard = match near {
+        Some(d) => Some(crate::bandwidth::Hf21Guard::new(
+            0,
+            Some(d),
+            None,
+            false,
+            false,
+            false,
+        )?),
+        None => None,
+    };
+    Some((crate::bandwidth::Hf21::new(snr, short, pull)?, guard))
+}
+
+/// Task E-90 (D-0470 — T-181 passed cells of S-80's C71, design 14 §3.2.4·§3.2.4.1): where
+/// the near-threshold rescue of long sfb `lo`…20 is on by default, the one table — a band its
+/// own mask would code zero (`E_b < M_b`) but within `δ` dB of it (`E_b ≥ 10^{−δ/10}·M_b`)
+/// gets `M_b ← 10^{−s/10}·E_b`. A row applies to a stream that is all of
+///
+/// | condition | value | why |
+/// |---|---|---|
+/// | preset | [`Preset::Normal`] | the measured preset |
+/// | rate | the caller's CBR `kbps` of the row (ABR 128 and VBR are not rows) | T-181 cells CBR 112 and 128 (ABR 128 failed: pre-echo on attack items) |
+/// | stream | MPEG-1 44.1/48 kHz, any channels | the sets' rates (T-181 public 24) |
+///
+/// with [`RateTable::Auto`] on the measured quantisation path; off switch
+/// [`Overrides::no_rescue`] (it also turns the row's reach off). An experiment
+/// `Encoder::set_rescue` / `set_reach` replaces the row's values. CBR 128 does not take C70
+/// ([`HF21_DEFAULT`] has no 128 row): T-181 found C70 eating into C71's gain there; nor the
+/// reach (T-183 Ⓡ128 failed).
+///
+/// | kbps | `lo` | `δ` (dB) | `s` (dB) | hold | reach (S-82) | measured |
+/// |---|---|---|---|---|---|---|
+/// | 112 | 17 | 18 | 3 | no | `Pull(2)` (task E-92) | S-80 ES, T-181 Ⓡ (ViSQOL +0.152, 2f +0.53); T-183 Ⓡ112 reach (+0.036, 2f −0.02) |
+/// | 128 | 17 | 18 | 3 | no | — | S-80 ES, T-181 Ⓡ (ViSQOL +0.072, 2f +0.31) |
+pub(crate) const RESCUE_DEFAULT: [(u16, u8, u8, u8, bool, Option<u8>); 2] = [
+    (112, 17, 18, 3, false, Some(2)),
+    (128, 17, 18, 3, false, None),
+];
+
+/// Task E-93 (D-0475 — T-184 passed cells of S-83's C74, design 14 §3.2.5): where the
+/// high-band hold of VBR long granules is on by default, the one table — a band of long sfb
+/// `lo`…20 (21 for the floor) the previous long granule of the channel slot coded stays on for
+/// at most `age` granules: (A) its start scalefactor so that its largest line quantises to 1,
+/// past `SFMAX` the global-gain share of at most `pull` units; (B) after quantisation one ±1
+/// at its largest line when it came out all zero and one value's energy stays at or under the
+/// band's. A row applies to a stream that is all of
+///
+/// | condition | value | why |
+/// |---|---|---|
+/// | preset | [`Preset::Normal`] | the measured preset |
+/// | rate | VBR of the row's integer step (V1, V3, V5…V9, ABR and CBR are not rows) | T-184 cells V2 and V4, V0 (an extra cell; its ×rt re-measured −2.8 %, D-0475) |
+/// | stream | MPEG-1 44.1/48 kHz, any channels | the sets' rates (T-184 public 24) |
+///
+/// with [`RateTable::Auto`] on the measured quantisation path; off switch
+/// [`Overrides::no_hf_keep`]. An experiment `Encoder::set_hf_keep` replaces the row's values.
+/// It goes with V2's all3 (E-91) and C70 (E-89) and V4's G-k + C68 (E-83) — T-184 judged Ⓚ on
+/// top of them.
+///
+/// | V | `lo` | age | pull | (A) start | (B) floor | measured |
+/// |---|---|---|---|---|---|---|
+/// | 0 | 17 | 8 | 2 | yes | yes | T-184 Ⓚ V0 (ViSQOL +0.0060, 2f +0.04) |
+/// | 2 | 17 | 8 | 2 | yes | yes | S-83 ES, T-184 Ⓚ V2 (ViSQOL +0.0161, 2f +0.05) |
+/// | 4 | 17 | 8 | 2 | yes | yes | S-83 ES, T-184 Ⓚ V4 (ViSQOL +0.0205, 2f +0.51) |
+pub(crate) const HF_KEEP_DEFAULT: [(u8, crate::bandwidth::HfKeep); 3] = {
+    const K: crate::bandwidth::HfKeep = crate::bandwidth::HfKeep {
+        lo: 17,
+        age: 8,
+        start: true,
+        pull: 2,
+        floor: true,
+    };
+    [(0, K), (2, K), (4, K)]
+};
+
+/// Task E-93: the [`HF_KEEP_DEFAULT`] row of a stream; `None` when no row applies (see the
+/// table's conditions).
+fn hf_keep_default(cfg: &EncoderConfig, c: &Config) -> Option<crate::bandwidth::HfKeep> {
+    let RateMode::Vbr { quality } = cfg.mode else {
+        return None;
+    };
+    if cfg.overrides.no_hf_keep || !on_c7x_path(cfg, c) {
+        return None;
+    }
+    // The VBR stream of that step (not an ABR whose key reads as that step).
+    if c.abr.is_some() || c.vbr != Some(quality) {
+        return None;
+    }
+    let (_, k) = HF_KEEP_DEFAULT.into_iter().find(|r| r.0 == quality)?;
+    k.is_valid().then_some(k)
+}
+
+/// Task E-95 (D-0513 — T-192 Ⓒv, S-99 C102, design 14 §2.4.16): the `ΔL` added to the VBR
+/// noise target of VBR V2's SHORT granules (on top of the stream's C45 `vbr_short_dl`). Only
+/// the block type picks the granules (P-19 §5 ⑦): a constant on the SHORT block's target, no
+/// second coding pass, no PE.
+pub(crate) const V2_SHORT_DL: u16 = 1536;
+
+/// Task E-95: whether a stream takes [`V2_SHORT_DL`] — VBR quality 2 (an integer step; V1
+/// and V3 are not engaged), the VBR stream of that step (not an ABR), on the T-192 streams
+/// ([`on_c7x_path`]: [`Preset::Normal`], [`RateTable::Auto`], the measured quantisation path,
+/// MPEG-1 44.1/48 kHz), not switched off ([`Overrides::no_short_dl`]). An experiment
+/// `Encoder::set_short_dl` replaces the value.
+fn v2_short_dl_engaged(cfg: &EncoderConfig, c: &Config) -> bool {
+    matches!(cfg.mode, RateMode::Vbr { quality: 2 })
+        && c.vbr == Some(2)
+        && c.abr.is_none()
+        && !cfg.overrides.no_short_dl
+        && on_c7x_path(cfg, c)
+}
+
+/// Task E-96 (D-0560 — T-194 QC, T-195): CBR 320's attack and high-band bundle, the
+/// values of the conformance arm `--edge-win cbr:12:35 --short-scale0 cbr --gate-anchor cbr:4
+/// --short-guard 5 --sm21 8:4:r --c98-guard 6 --c98-cap 512`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct C320Qc {
+    /// S-111 W1 (C115): the attack-edge window threshold `E` dB (design 11 §7.2.2).
+    pub edge_db: u8,
+    /// S-113 G1: W1's depth threshold `D` dB (design 11 §7.2.3).
+    pub edge_depth_db: u8,
+    /// S-114: the C114 guard `G` (SHORT units keep `scalefac_scale = 0`, design 11 §7.3.1).
+    pub scale0_guard: u8,
+    /// S-112 C116: the (b2) gate anchor `k` slots back (design 11 §2.6.13).
+    pub gate_back: u8,
+    /// S-97 C98: the S unit's safety steps `δ` under its mask (design 14 §2.4.14).
+    pub s_delta: u8,
+    /// S-97 C98: the share (eighths) of the S surplus moved to M.
+    pub s_share: u8,
+    /// S-105 C107: the L/R-noise guard `k` steps (design 14 §2.4.22).
+    pub lr_guard: u8,
+    /// S-107 C110: the per-granule cap of the move, bits (design 14 §2.4.24).
+    pub move_cap: u16,
+}
+
+/// Task E-96: [`C320Qc`]'s values (T-194 QC).
+pub(crate) const C320_QC: C320Qc = C320Qc {
+    edge_db: 12,
+    edge_depth_db: 35,
+    scale0_guard: 5,
+    gate_back: 4,
+    s_delta: 8,
+    s_share: 4,
+    lr_guard: 6,
+    move_cap: 512,
+};
+
+/// Task E-96: whether a stream takes [`C320_QC`] — CBR 320 (the caller's rate; ABR and VBR
+/// are not), two channels (C98 moves bits between the M/S units; mono keeps its bytes), on
+/// the T-194/T-195 streams ([`on_c7x_path`]: [`Preset::Normal`], [`RateTable::Auto`], the
+/// measured quantisation path, MPEG-1 44.1/48 kHz) with block switching, not switched off
+/// ([`Overrides::no_c320_qc`]). The experiment setters of the parts still replace their part.
+fn c320_qc_engaged(cfg: &EncoderConfig, c: &Config) -> bool {
+    matches!(cfg.mode, RateMode::Cbr { kbps: 320 })
+        && c.vbr.is_none()
+        && c.abr.is_none()
+        && cfg.channels == 2
+        && c.blocks == BlockMode::Auto
+        && !cfg.overrides.no_c320_qc
+        && on_c7x_path(cfg, c)
+}
+
+/// Task E-97 (D-0633 — T-207 `s40`, S-132): CBR 320's bit-split and band bundle on top of
+/// [`C320_QC`], the values of the conformance arm `--gg-driven once:12:4 --gg-rest 3 --ms-rho
+/// -:- --b2-gate 12 --rise-draw 15:20:30:800:800:800:3200:64:400:16 --side-split 400:580
+/// --lowpass hz:20375` (48 kHz) / `hz:20098` (44.1 kHz).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct C320S40 {
+    /// S-123 ⓑ (09 §6.14): steps under the mask step, bands under 4 kHz.
+    pub gg_lo: u8,
+    /// S-123 ⓑ: steps under the mask step, bands at or above 4 kHz.
+    pub gg_hi: u8,
+    /// S-125 kr (09 §6.15): S-123 ⓑ rests on a granule whose own rise ≥ this (dB).
+    pub gg_rest_db: u8,
+    /// S-127 (11 §2.6.17): the (b2) gate threshold (dB; the config's 15 at CBR 320 → 12).
+    pub b2_gate_db: u8,
+    /// S-108 C112 (10 §4.9): the change steps (dB).
+    pub rise_edges: [u8; 3],
+    /// S-108 C112: the bits a granule draws at each step.
+    pub rise_bits: [u16; 3],
+    /// S-108: frame cap of the drawn bits.
+    pub draw_cap: u32,
+    /// S-108: reservoir floor (bytes) the draw leaves.
+    pub draw_keep: u32,
+    /// S-108: refill level (bytes) under which all-long frames repay.
+    pub draw_refill: u32,
+    /// S-108: repayment `8·slots / repay` bits.
+    pub draw_repay: u8,
+    /// S-132 (14 §2.4.28): the side-energy split `(a, c)` in thousandths.
+    pub side_split: (u16, u16),
+    /// S-131 (14 §2.4): the lowpass at 44.1 kHz (Hz).
+    pub lowpass_44k1: u32,
+    /// S-131: the lowpass at 48 kHz (Hz).
+    pub lowpass_48k: u32,
+}
+
+/// Task E-97: [`C320S40`]'s values (T-207 `s40`; m0 = both `ρ` conditions dropped).
+pub(crate) const C320_S40: C320S40 = C320S40 {
+    gg_lo: 12,
+    gg_hi: 4,
+    gg_rest_db: 3,
+    b2_gate_db: 12,
+    rise_edges: [15, 20, 30],
+    rise_bits: [800, 800, 800],
+    draw_cap: 3200,
+    draw_keep: 64,
+    draw_refill: 400,
+    draw_repay: 16,
+    side_split: (400, 580),
+    lowpass_44k1: 20_098,
+    lowpass_48k: 20_375,
+};
+
+/// Task E-97: whether a stream takes [`C320_S40`] — a [`C320_QC`] stream (`s40` was measured
+/// on top of it, so [`Overrides::no_c320_qc`] turns both off) not switched off with
+/// [`Overrides::no_c320_s40`].
+fn c320_s40_engaged(cfg: &EncoderConfig, c: &Config) -> bool {
+    !cfg.overrides.no_c320_s40 && c320_qc_engaged(cfg, c)
+}
+
+/// Task E-97: the S-131 band of a CBR 320 `s40` stream at stream rate `fs`, filled into
+/// [`EncoderConfig::lowpass_hz`] while it is `None` and without `no_lowpass` (the caller's own
+/// cut wins; the rest of `s40` stays on). The conditions of [`c320_s40_engaged`] read from the
+/// configuration before validation (the same streams: CBR 320, two channels, block switching,
+/// [`Preset::Normal`], [`RateTable::Auto`], the measured path, MPEG-1 44.1/48 kHz).
+fn c320_s40_lowpass(cfg: &EncoderConfig, fs: u32) -> Option<u32> {
+    let o = &cfg.overrides;
+    let on = matches!(cfg.mode, RateMode::Cbr { kbps: 320 })
+        && cfg.channels == 2
+        && !o.no_c320_qc
+        && !o.no_c320_s40
+        && o.block_switching
+        && !o.long_blocks_only
+        && o.block_sequence.is_none()
+        && matches!(cfg.preset, Preset::Normal)
+        && o.rate_table == RateTable::Auto
+        && o.on_measured_path()
+        && cfg.lowpass_hz.is_none()
+        && !o.no_lowpass;
+    match fs {
+        44_100 if on => Some(C320_S40.lowpass_44k1),
+        48_000 if on => Some(C320_S40.lowpass_48k),
+        _ => None,
+    }
+}
+
+/// Task E-90: the [`RESCUE_DEFAULT`] row of a stream, as the frame coder's values — the
+/// rescue and (task E-92) the row's S-82 reach; `None` when no row applies (see the table's
+/// conditions).
+fn rescue_default(
+    cfg: &EncoderConfig,
+    c: &Config,
+) -> Option<(crate::bandwidth::Rescue, Option<crate::bandwidth::Reach>)> {
+    let RateMode::Cbr { kbps } = cfg.mode else {
+        return None;
+    };
+    if cfg.overrides.no_rescue || !on_c7x_path(cfg, c) {
+        return None;
+    }
+    let (_, lo, delta, snr, hold, reach) = RESCUE_DEFAULT.into_iter().find(|r| r.0 == kbps)?;
+    Some((
+        crate::bandwidth::Rescue::new(lo, delta, snr, hold)?,
+        reach.map(crate::bandwidth::Reach::Pull),
+    ))
+}
+
+/// Task E-91 (D-0471 — T-182 Ⓥ2, design 17 §10.23 'all3'): whether a stream takes VBR V2's
+/// all3 bundle — one-pass symmetric G-k ([`crate::vbr::GK_V2`]) at the base `L′`
+/// [`crate::vbr::GK_V2_L_PRIME`], the C72 reservoir hold ([`crate::vbr::V2_HOLD`], a PE-free
+/// level rule — D-0151 ③) and the C71 near-threshold rescue (`17:18:3`, as [`RESCUE_DEFAULT`]):
+/// VBR quality 2 (an integer step; V1 and V3 are not engaged) on the T-180/181/182 streams
+/// ([`on_c7x_path`]: [`Preset::Normal`], [`RateTable::Auto`], the measured quantisation path,
+/// MPEG-1 44.1/48 kHz), not switched off ([`Overrides::no_v2_all3`]). Experiment knobs
+/// (`set_vbr_gk`, `set_vbr_hold`, `set_rescue`, `vbr_l`) still replace their part.
+fn v2_all3_engaged(cfg: &EncoderConfig, c: &Config) -> bool {
+    matches!(cfg.mode, RateMode::Vbr { quality: 2 })
+        && c.vbr == Some(2)
+        && c.abr.is_none()
+        && !cfg.overrides.no_v2_all3
+        && on_c7x_path(cfg, c)
+}
+
 /// `f32` input as it is — one function item, so [`Encoder::push`] and the E-83 look-ahead's
 /// replay share one instance of `push_with` (wasm size).
 fn same(v: f32) -> f32 {
@@ -5466,6 +7575,11 @@ fn hf_keep_of(c: &Config, h: u16, hf_hz: u32) -> (usize, f32) {
 struct Look {
     acc: crate::elastic::FeatAcc,
     buf: Vec<f32>,
+    /// Input channels and rate (task E-91: a whole-input decision, [`Encoder::decide_on_whole`]).
+    #[cfg_attr(not(feature = "experiments"), allow(dead_code))]
+    ch: usize,
+    #[cfg_attr(not(feature = "experiments"), allow(dead_code))]
+    rate: u32,
 }
 
 impl Look {
@@ -5475,6 +7589,8 @@ impl Look {
         Self {
             acc: crate::elastic::FeatAcc::new(ch, cfg.sample_rate, Some(limit)),
             buf: Vec::new(),
+            ch,
+            rate: cfg.sample_rate,
         }
     }
 }
@@ -5482,8 +7598,22 @@ impl Look {
 /// Task E-83: the C67 statistics of a whole input read in pieces of [`PULL_CHUNK`] values
 /// (the one-shot paths' C68 decision, in place of the look-ahead), reporting to `meter`.
 fn whole_feat(cfg: &EncoderConfig, pcm: &[f32], meter: &mut Meter<'_>) -> crate::elastic::ItemFeat {
-    let mut acc =
-        crate::elastic::FeatAcc::new(usize::from(cfg.channels.max(1)), cfg.sample_rate, None);
+    whole_feat_of(
+        usize::from(cfg.channels.max(1)),
+        cfg.sample_rate,
+        pcm,
+        meter,
+    )
+}
+
+/// [`whole_feat`] of `ch` channels at input rate `rate`.
+fn whole_feat_of(
+    ch: usize,
+    rate: u32,
+    pcm: &[f32],
+    meter: &mut Meter<'_>,
+) -> crate::elastic::ItemFeat {
+    let mut acc = crate::elastic::FeatAcc::new(ch, rate, None);
     for piece in pcm.chunks(PULL_CHUNK) {
         acc.push(piece);
         meter.add(piece.len());
