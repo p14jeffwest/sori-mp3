@@ -1,4 +1,4 @@
-"""sori-mp3: an MP3 encoder (LAME-level, pure Rust) and decoder.
+"""sori-mp3: an MP3 encoder and decoder in pure Rust.
 
     >>> import sori_mp3
     >>> mp3 = sori_mp3.encode(pcm, 44100, 2)            # float32 or int16, interleaved

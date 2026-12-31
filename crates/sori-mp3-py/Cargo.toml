@@ -4,7 +4,7 @@
 [package]
 name = "sori-mp3-py"
 description = "Python binding of the sori-mp3 encoder (GPL-3.0-only + commercial) and decoder: encode PCM to MP3, decode MP3 to PCM."
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.85"
 # GPL-3.0-only, or a commercial license from the copyright holder (D-0438, COMMERCIAL.md):

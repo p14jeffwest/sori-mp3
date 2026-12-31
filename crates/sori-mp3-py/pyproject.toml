@@ -6,7 +6,7 @@ build-backend = "maturin"
 
 [project]
 name = "sori-mp3"
-description = "MP3 encoder (LAME-level, pure Rust) and decoder for Python: PCM to MP3 and back, no C."
+description = "MP3 encoder (pure Rust, on par with LAME 3.100 on objective metrics) and decoder for Python: PCM to MP3 and back, no C."
 readme = "README.md"
 requires-python = ">=3.9"
 license = "GPL-3.0-only"
